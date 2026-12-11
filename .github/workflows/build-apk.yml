@@ -35,7 +35,56 @@ jobs:
           java-version: 21
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        shell: bash
+        run: |
+          set -e
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_DIR" ]; then
+            SDK_DIR="$HOME/android-sdk"
+            mkdir -p "$SDK_DIR"
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+
+          run_sdk() {
+            if [ ! -w "$SDK_DIR" ] && command -v sudo >/dev/null 2>&1; then
+              sudo -E env "PATH=$PATH" "$@"
+            else
+              "$@"
+            fi
+          }
+
+          if [ ! -d "$SDK_DIR/platforms/android-35" ] || [ ! -d "$SDK_DIR/build-tools/35.0.0" ] || [ ! -f "$SDK_DIR/licenses/android-sdk-license" ]; then
+            SDKMANAGER=""
+            for candidate in \
+              "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" \
+              "$SDK_DIR/cmdline-tools/bin/sdkmanager" \
+              $(find "$SDK_DIR/cmdline-tools" -maxdepth 3 -name sdkmanager 2>/dev/null | head -n 1); do
+              if [ -x "$candidate" ]; then
+                SDKMANAGER="$candidate"
+                break
+              fi
+            done
+
+            if [ -z "$SDKMANAGER" ]; then
+              echo "Downloading Android command-line tools..."
+              run_sdk mkdir -p "$SDK_DIR/cmdline-tools"
+              curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+              rm -rf /tmp/cmdline-extract
+              unzip -q -o /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
+              run_sdk rm -rf "$SDK_DIR/cmdline-tools/latest"
+              run_sdk mv /tmp/cmdline-extract/cmdline-tools "$SDK_DIR/cmdline-tools/latest"
+              rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract
+              SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+            fi
+
+            echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+            yes | run_sdk "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null || true
+            run_sdk "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          else
+            echo "Using pre-installed Android SDK at $SDK_DIR (android-35 & build-tools 35.0.0 ready)."
+          fi
 
       - name: Ensure ImageMagick is available for icon sizing
         run: |
@@ -61,12 +110,13 @@ jobs:
           fi
           npx cap sync android
           node scripts/configure-android.mjs
+          printf "sdk.dir=%s\n" "$ANDROID_HOME" > android/local.properties
 
       - name: Build Debug APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --no-daemon
 
       - name: Prepare APK filename
         run: |
