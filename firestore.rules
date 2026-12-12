@@ -140,6 +140,7 @@ service cloud.firestore {
               'mimeType',
               'caption',
               'durationSec',
+              'replyTo',
               'vanish',
               'seenBy',
               'createdAtMs',
@@ -160,6 +161,16 @@ service cloud.firestore {
             && (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 100))
             && (!('caption' in data) || (data.caption is string && data.caption.size() <= 300))
             && (!('durationSec' in data) || (data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 3600))
+            && (!('replyTo' in data) || (
+              data.replyTo is map
+              && data.replyTo.keys().hasAll(['id', 'senderId', 'senderName', 'type', 'preview'])
+              && data.replyTo.keys().hasOnly(['id', 'senderId', 'senderName', 'type', 'preview'])
+              && data.replyTo.id is string && data.replyTo.id.size() >= 1 && data.replyTo.id.size() <= 128
+              && data.replyTo.senderId is string && data.replyTo.senderId.size() >= 1 && data.replyTo.senderId.size() <= 64
+              && data.replyTo.senderName is string && data.replyTo.senderName.size() >= 1 && data.replyTo.senderName.size() <= 30
+              && data.replyTo.type in ['text', 'photo', 'video', 'voice']
+              && data.replyTo.preview is string && data.replyTo.preview.size() <= 200
+            ))
             && data.vanish is bool
             && data.seenBy is list
             && data.seenBy.size() >= 1

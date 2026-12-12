@@ -45,6 +45,14 @@ export interface PresenceLogEntry {
   timestamp: number;
 }
 
+export interface ChatReplyTarget {
+  id: string;
+  senderId: string;
+  senderName: string;
+  type: 'text' | 'photo' | 'video' | 'voice';
+  preview: string;
+}
+
 export interface ChatMessage {
   id: string;
   roomCode: string;
@@ -57,6 +65,7 @@ export interface ChatMessage {
   mimeType?: string;
   caption?: string;
   durationSec?: number;
+  replyTo?: ChatReplyTarget;
   vanish: boolean;
   createdAt: number;
   seenBy: string[];

@@ -164,6 +164,10 @@
           "type": "integer",
           "description": "Duration in seconds for voice or video messages."
         },
+        "replyTo": {
+          "type": "object",
+          "description": "Optional quoted message metadata when replying to a specific message."
+        },
         "vanish": {
           "type": "boolean",
           "description": "Whether message is a vanish message."

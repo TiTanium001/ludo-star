@@ -17,12 +17,12 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { ChatMember, ChatMessage } from '../types';
+import { ChatMember, ChatMessage, ChatReplyTarget } from '../types';
 
 export const MAX_CHANNEL_MEMBERS = 3;
 const FIRESTORE_MEDIA_PREFIX = 'firestore://';
 const FIRESTORE_CHUNK_RAW_BYTES = 380 * 1024; // ~507KB base64 per chunk, well below 1MB doc limit
-const MAX_FIRESTORE_MEDIA_BYTES = 10 * 1024 * 1024; // 10MB fallback cap
+export const MAX_FIRESTORE_MEDIA_BYTES = 10.5 * 1024 * 1024; // 10.5MB cap (<= 29 chunks, <= 15MB rule)
 
 const cloudMediaObjectUrlCache = new Map<string, string>();
 const cloudMediaBlobCache = new Map<string, Blob>();
@@ -43,7 +43,9 @@ export function normalizePlayableMimeType(
   if (
     clean === 'video/quicktime' ||
     clean === 'video/x-m4v' ||
-    clean === 'video/mp4v-es'
+    clean === 'video/mp4v-es' ||
+    clean === 'video/3gpp' ||
+    clean === 'video/x-matroska'
   ) {
     return 'video/mp4';
   }
@@ -370,6 +372,18 @@ export async function saveCloudMessage(params: {
   }
   if (typeof params.message.durationSec === 'number') {
     payload.durationSec = Math.max(0, Math.min(3600, Math.floor(params.message.durationSec)));
+  }
+  if (params.message.replyTo && params.message.replyTo.id) {
+    const rt = params.message.replyTo;
+    const rtType =
+      rt.type === 'photo' || rt.type === 'video' || rt.type === 'voice' ? rt.type : 'text';
+    payload.replyTo = {
+      id: sanitizeDeviceGuestId(rt.id),
+      senderId: sanitizeDeviceGuestId(rt.senderId || 'guest'),
+      senderName: (rt.senderName || 'Guest').trim().slice(0, 30) || 'Guest',
+      type: rtType,
+      preview: (rt.preview || 'Message').trim().slice(0, 200),
+    };
   }
 
   try {
@@ -756,6 +770,24 @@ export function subscribeToChannelRealtime(
         (snap) => {
           const list: ChatMessage[] = snap.docs.map((d) => {
             const data = d.data();
+            let replyTo: ChatReplyTarget | undefined;
+            if (data.replyTo && typeof data.replyTo === 'object') {
+              const rt = data.replyTo as Record<string, unknown>;
+              const rtId = typeof rt.id === 'string' ? rt.id : '';
+              if (rtId) {
+                const rtType =
+                  rt.type === 'photo' || rt.type === 'video' || rt.type === 'voice'
+                    ? rt.type
+                    : 'text';
+                replyTo = {
+                  id: rtId,
+                  senderId: typeof rt.senderId === 'string' ? rt.senderId : '',
+                  senderName: typeof rt.senderName === 'string' ? rt.senderName : 'Guest',
+                  type: rtType,
+                  preview: typeof rt.preview === 'string' ? rt.preview : 'Message',
+                };
+              }
+            }
             return {
               id: String(data.id || d.id),
               roomCode: code,
@@ -768,6 +800,7 @@ export function subscribeToChannelRealtime(
               mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
               caption: typeof data.caption === 'string' ? data.caption : undefined,
               durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
+              replyTo,
               vanish: Boolean(data.vanish),
               createdAt: typeof data.createdAtMs === 'number' ? data.createdAtMs : Date.now(),
               seenBy: Array.isArray(data.seenBy) ? data.seenBy.map(String) : [],

@@ -856,11 +856,13 @@ export const SnapchatCamera: React.FC<SnapchatCameraProps> = ({
           'video/webm',
         ]
       : [
-          'video/webm;codecs=vp8,opus',
-          'video/webm;codecs=vp9,opus',
-          'video/webm',
           'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+          'video/mp4;codecs=avc1,mp4a.40.2',
           'video/mp4',
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=h264,opus',
+          'video/webm',
+          'video/webm;codecs=vp9,opus',
         ];
 
     const supportedMime =

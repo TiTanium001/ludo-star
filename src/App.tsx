@@ -368,7 +368,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-[100dvh] w-full bg-[#12020b] md:flex md:items-center md:justify-center md:p-4">
+    <div className="h-[100dvh] w-full overflow-hidden bg-[#12020b] md:flex md:items-center md:justify-center md:p-4">
       <InAppAlertBanner
         alert={globalAlert}
         onDismiss={() => setGlobalAlert(null)}
@@ -382,7 +382,7 @@ export default function App() {
         }}
       />
 
-      <div className="relative w-full h-[100dvh] md:h-[min(94dvh,780px)] md:w-full md:max-w-[430px] bg-[#230616] text-white overflow-hidden md:rounded-[32px] md:border md:border-white/15 md:shadow-[0_24px_80px_rgba(0,0,0,0.85)] [transform:translateZ(0)]">
+      <div className="relative w-full h-full md:h-[min(94dvh,780px)] md:w-full md:max-w-[430px] bg-[#230616] text-white overflow-hidden md:rounded-[32px] md:border md:border-white/15 md:shadow-[0_24px_80px_rgba(0,0,0,0.85)] [transform:translateZ(0)]">
       {screen === 'login' && (
         <LoginScreen
           profile={profile}

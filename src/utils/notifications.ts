@@ -14,6 +14,7 @@ export interface LudoNativeBridge {
   setChatScreenActive: (active: boolean) => void;
   consumePendingOpenChat?: () => boolean;
   saveMediaToDownloads?: (dataUrl: string, fileName: string, mimeType: string) => boolean;
+  cacheVideoFile?: (dataUrl: string, fileName: string) => string | null;
   updateNotificationConfig: (jsonConfig: string) => void;
   sendTestNotification: (title: string, body: string, vibrate: boolean) => void;
 }
@@ -174,6 +175,16 @@ export function saveNativeMediaToDownloads(
     return Boolean(window.LudoNative.saveMediaToDownloads(dataUrl, fileName, mimeType));
   } catch {
     return false;
+  }
+}
+
+export function cacheNativeVideoFile(dataUrl: string, fileName: string): string | null {
+  if (!isNativeAndroid() || !window.LudoNative?.cacheVideoFile) return null;
+  try {
+    const res = window.LudoNative.cacheVideoFile(dataUrl, fileName);
+    return res && res.length > 0 ? res : null;
+  } catch {
+    return null;
   }
 }
 

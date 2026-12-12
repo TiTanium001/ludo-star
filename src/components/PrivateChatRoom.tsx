@@ -19,6 +19,7 @@ import {
   MessageSquare,
   Mic,
   Play,
+  Reply,
   RotateCcw,
   Send,
   Settings,
@@ -35,7 +36,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { ChatMember, ChatMessage } from '../types';
+import { ChatMember, ChatMessage, ChatReplyTarget } from '../types';
 import { SnapchatCamera } from './SnapchatCamera';
 import { InAppAlertBanner, InAppAlertPayload } from './InAppAlertBanner';
 import {
@@ -53,6 +54,7 @@ import {
   openNativeNotificationChannelSettings,
   openNativeNotificationSettings,
   requestNativeBatteryUnrestricted,
+  cacheNativeVideoFile,
   saveNativeMediaToDownloads,
   showLocalBackgroundNotification,
   subscribeToBackgroundPush,
@@ -75,6 +77,7 @@ import {
   leaveCloudChannel,
   markCloudMessagesSeen,
   MAX_CHANNEL_MEMBERS,
+  MAX_FIRESTORE_MEDIA_BYTES,
   MediaKindHint,
   normalizeChannelCode,
   normalizePlayableMimeType,
@@ -621,6 +624,29 @@ const CloudVideo: React.FC<{
     setUsedDataFallback(true);
     setConvertingFallback(true);
     try {
+      if (isNativeAndroid()) {
+        try {
+          const { blob, mimeType } = await resolveCloudMediaBlob(mediaUrl, effectiveSrc, 'video');
+          const dataUrl = await blobToDataUrl(blob);
+          const ext = mimeToFileExt(mimeType, 'video');
+          const cachedUrl = cacheNativeVideoFile(
+            dataUrl,
+            `chat_video_${Date.now()}.${ext}`
+          );
+          if (cachedUrl) {
+            setEffectiveSrc(cachedUrl);
+            setPlaybackError(false);
+            return;
+          }
+          if (blob.size <= 3.5 * 1024 * 1024) {
+            setEffectiveSrc(dataUrl);
+            setPlaybackError(false);
+            return;
+          }
+        } catch {
+          // fall through to standard dataUrl fallback below
+        }
+      }
       const dataUrl = await getCloudMediaDataUrlFallback(mediaUrl, effectiveSrc, 'video');
       setEffectiveSrc(dataUrl);
       setPlaybackError(false);
@@ -631,7 +657,7 @@ const CloudVideo: React.FC<{
     }
   }, [usedDataFallback, convertingFallback, mediaUrl, effectiveSrc]);
 
-  // Proactively fall back from blob: to data: URL if Android WebView stalls without loading metadata
+  // Proactively fall back from blob: to Capacitor range-stream cache file / data: URL if Android WebView stalls
   useEffect(() => {
     if (!effectiveSrc || !effectiveSrc.startsWith('blob:') || usedDataFallback) return;
     const timer = window.setTimeout(() => {
@@ -639,7 +665,7 @@ const CloudVideo: React.FC<{
       if (vid && vid.readyState === 0 && !vid.error) {
         void triggerDataUrlFallback();
       }
-    }, 2200);
+    }, 2400);
     return () => window.clearTimeout(timer);
   }, [effectiveSrc, usedDataFallback, triggerDataUrlFallback]);
 
@@ -680,14 +706,41 @@ const CloudVideo: React.FC<{
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Retry</span>
               </button>
-              <a
-                href={effectiveSrc}
-                download="chat-video.mp4"
+              <button
+                type="button"
+                onClick={() => {
+                  void (async () => {
+                    try {
+                      const { blob, mimeType } = await resolveCloudMediaBlob(
+                        mediaUrl,
+                        effectiveSrc,
+                        'video'
+                      );
+                      const ext = mimeToFileExt(mimeType, 'video');
+                      const fileName = `LudoStar_video_${Date.now()}.${ext}`;
+                      if (isNativeAndroid()) {
+                        const dataUrl = await blobToDataUrl(blob);
+                        saveNativeMediaToDownloads(dataUrl, fileName, mimeType);
+                      } else {
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = fileName;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+                      }
+                    } catch {
+                      // ignore
+                    }
+                  })();
+                }}
                 className="px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-xs font-semibold text-white flex items-center gap-1"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Save</span>
-              </a>
+              </button>
             </>
           )}
         </div>
@@ -793,6 +846,199 @@ const CloudAudio: React.FC<{
   return <audio src={src} autoPlay={autoPlay} controls preload="metadata" className={className} />;
 };
 
+function buildReplyTarget(msg: ChatMessage): ChatReplyTarget {
+  let preview = '';
+  if (msg.type === 'text') {
+    preview = (msg.text || '').trim().slice(0, 140) || 'Message';
+  } else if (msg.type === 'photo') {
+    preview = msg.caption?.trim() ? `📷 ${msg.caption.trim().slice(0, 120)}` : '📷 Photo';
+  } else if (msg.type === 'video') {
+    preview = msg.caption?.trim() ? `🎥 ${msg.caption.trim().slice(0, 120)}` : '🎥 Video';
+  } else {
+    preview = msg.durationSec ? `🎤 Voice (${msg.durationSec}s)` : '🎤 Voice message';
+  }
+  return {
+    id: msg.id,
+    senderId: msg.senderId,
+    senderName: msg.senderName.trim().slice(0, 30) || 'Guest',
+    type: msg.type,
+    preview: preview.slice(0, 200),
+  };
+}
+
+const SWIPE_REPLY_THRESHOLD = 46;
+const SWIPE_REPLY_MAX_X = 76;
+
+const SwipeableMessageRow: React.FC<{
+  isMe: boolean;
+  highlighted?: boolean;
+  onReply: () => void;
+  rowRef?: (el: HTMLDivElement | null) => void;
+  children: React.ReactNode;
+}> = ({ isMe, highlighted, onReply, rowRef, children }) => {
+  const [dragX, setDragX] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const gestureRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    mode: 'pending' | 'horizontal' | 'vertical';
+    hapticFired: boolean;
+    lastDragX: number;
+  }>({
+    active: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    mode: 'pending',
+    hapticFired: false,
+    lastDragX: 0,
+  });
+  const suppressClickRef = useRef(false);
+
+  const resetGesture = () => {
+    gestureRef.current.active = false;
+    gestureRef.current.pointerId = null;
+    gestureRef.current.mode = 'pending';
+    gestureRef.current.hapticFired = false;
+    gestureRef.current.lastDragX = 0;
+    setDragging(false);
+    setDragX(0);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('audio, input, textarea, [data-no-swipe="true"]')) return;
+
+    gestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      mode: 'pending',
+      hapticFired: false,
+      lastDragX: 0,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId || g.mode === 'vertical') return;
+
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+
+    if (g.mode === 'pending') {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      if (Math.abs(dy) > Math.abs(dx) * 0.9 || dx < 4) {
+        g.mode = 'vertical';
+        return;
+      }
+      g.mode = 'horizontal';
+      setDragging(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if pointer capture is unavailable
+      }
+    }
+
+    if (g.mode === 'horizontal') {
+      const clamped = Math.max(0, Math.min(SWIPE_REPLY_MAX_X, dx * 0.85));
+      g.lastDragX = clamped;
+      setDragX(clamped);
+
+      if (clamped >= SWIPE_REPLY_THRESHOLD && !g.hapticFired) {
+        g.hapticFired = true;
+        try {
+          if (typeof navigator !== 'undefined' && navigator.vibrate) {
+            navigator.vibrate(18);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  const finishGesture = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (!g.active || g.pointerId !== e.pointerId) return;
+
+    const wasHorizontal = g.mode === 'horizontal';
+    const triggered = wasHorizontal && g.lastDragX >= SWIPE_REPLY_THRESHOLD;
+
+    if (wasHorizontal) {
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 120);
+    }
+
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+
+    resetGesture();
+    if (triggered) {
+      onReply();
+    }
+  };
+
+  const iconOpacity = Math.min(1, dragX / SWIPE_REPLY_THRESHOLD);
+  const iconScale = 0.6 + Math.min(0.5, (dragX / SWIPE_REPLY_THRESHOLD) * 0.45);
+  const readyToReply = dragX >= SWIPE_REPLY_THRESHOLD;
+
+  return (
+    <div
+      ref={rowRef}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishGesture}
+      onPointerCancel={finishGesture}
+      onClickCapture={(e) => {
+        if (suppressClickRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+      className={`relative group touch-pan-y select-none transition-colors duration-300 rounded-2xl ${
+        highlighted ? 'bg-indigo-500/20 ring-2 ring-indigo-400/75 px-1.5 py-1 -mx-1.5' : ''
+      }`}
+    >
+      {dragX > 2 && (
+        <div
+          style={{
+            opacity: iconOpacity,
+            transform: `translateY(-50%) scale(${iconScale})`,
+          }}
+          className={`absolute left-1 top-1/2 pointer-events-none w-8 h-8 rounded-full flex items-center justify-center shadow-lg transition-colors ${
+            readyToReply ? 'bg-indigo-500 text-white' : 'bg-white/15 text-slate-200'
+          }`}
+        >
+          <Reply className="w-4 h-4" />
+        </div>
+      )}
+
+      <div
+        style={{
+          transform: dragX > 0 ? `translate3d(${dragX}px, 0, 0)` : undefined,
+          transition: dragging ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+        }}
+        className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+      >
+        {children}
+      </div>
+    </div>
+  );
+};
+
 interface PrivateChatRoomProps {
   guestId: string;
   onExitToLudo: () => void;
@@ -871,6 +1117,35 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [typingUsers, setTypingUsers] = useState<Record<string, string>>({});
   const [textInput, setTextInput] = useState('');
+  const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const replyingToRef = useRef<ChatMessage | null>(null);
+  useEffect(() => {
+    replyingToRef.current = replyingTo;
+  }, [replyingTo]);
+  const messageRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const highlightTimerRef = useRef<number | null>(null);
+
+  const startReplyToMessage = useCallback((target: ChatMessage) => {
+    setReplyingTo(target);
+    textInputRef.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      textInputRef.current?.focus({ preventScroll: true });
+    });
+  }, []);
+
+  const scrollToMessage = useCallback((targetId: string) => {
+    const el = messageRowRefs.current[targetId];
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedMsgId(targetId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMsgId((cur) => (cur === targetId ? null : cur));
+    }, 1600);
+  }, []);
 
   // Camera & Snap viewer
   const [showCamera, setShowCamera] = useState(false);
@@ -1014,6 +1289,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
   const wsRef = useRef<WebSocket | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const lastCloudTypingSentRef = useRef<number>(0);
   const partnerTypingTimersRef = useRef<Record<string, number>>({});
@@ -1173,10 +1449,29 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     };
   }, [joinedRoom, restoringChannel, savedChannels, effectiveGuestId]);
 
-  // Auto-scroll to bottom when messages or typing update
+  // Auto-scroll to bottom when messages, typing, or mobile soft-keyboard viewport change
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, typingUsers]);
+
+  useEffect(() => {
+    if (!joinedRoom || typeof window === 'undefined' || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const handleViewportChange = () => {
+      if (window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (document.activeElement === textInputRef.current) {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      }
+    };
+    vv.addEventListener('resize', handleViewportChange);
+    vv.addEventListener('scroll', handleViewportChange);
+    return () => {
+      vv.removeEventListener('resize', handleViewportChange);
+      vv.removeEventListener('scroll', handleViewportChange);
+    };
+  }, [joinedRoom]);
 
   // Authoritative Cloud Firestore Real-time Sync + Best-Effort Typing/Push WS
   useEffect(() => {
@@ -1487,13 +1782,23 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     }
   }, [messages, joinedRoom, roomCode, effectiveGuestId, vanishTimerSec]);
 
-  const sendTextMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const sendTextMessage = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     const trimmed = textInput.trim();
     if (!trimmed || !roomCode) return;
 
     const msgId = generateUuid();
+    const replyTarget = replyingTo ? buildReplyTarget(replyingTo) : undefined;
     setTextInput('');
+    setReplyingTo(null);
+    // Keep soft keyboard open on both Web and Android APK after sending
+    const inputEl = textInputRef.current;
+    if (inputEl) {
+      inputEl.focus({ preventScroll: true });
+      requestAnimationFrame(() => {
+        textInputRef.current?.focus({ preventScroll: true });
+      });
+    }
     if (typingTimeoutRef.current !== null) {
       clearTimeout(typingTimeoutRef.current);
       typingTimeoutRef.current = null;
@@ -1515,6 +1820,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       senderName: guestNameRef.current.trim() || 'Guest',
       type: 'text',
       text: trimmed,
+      ...(replyTarget ? { replyTo: replyTarget } : {}),
       vanish: vanishMode,
       createdAt: Date.now(),
       seenBy: [effectiveGuestId],
@@ -1616,8 +1922,25 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
 
       let uploaded: { mediaId: string; mediaUrl: string; mimeType: string } | null = null;
 
-      // Try Express binary upload first when backend server is available
-      if (!isNativeAndroid() || getServerBaseUrl()) {
+      // Prefer Cloud Firestore first for all <= 10.5MB media so Web & Android APK both decode/play from anywhere
+      if (uploadBlob.size <= MAX_FIRESTORE_MEDIA_BYTES) {
+        try {
+          uploaded = await uploadMediaToCloud({
+            channelCode: roomCode,
+            senderId: effectiveGuestId,
+            blob: uploadBlob,
+            mimeType: cleanMime,
+          });
+        } catch (cloudErr) {
+          // Fall back to Express server upload only when backend server is available
+          if (isNativeAndroid() && !getServerBaseUrl()) {
+            throw cloudErr;
+          }
+        }
+      }
+
+      // Express binary upload for >10.5MB files or when cloud fallback is needed, always storing absolute URL when possible
+      if (!uploaded && (!isNativeAndroid() || getServerBaseUrl())) {
         try {
           const res = await fetch(
             getApiUrl(
@@ -1643,19 +1966,30 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
               mimeType?: string;
             };
             if (json.mediaId && json.mediaUrl) {
+              let resolvedRemoteUrl = json.mediaUrl;
+              if (!/^https?:\/\//i.test(resolvedRemoteUrl)) {
+                const originBase =
+                  getServerBaseUrl() ||
+                  (window.location.origin.startsWith('http') &&
+                  !/^https?:\/\/localhost(?::|$)/i.test(window.location.origin)
+                    ? window.location.origin
+                    : '');
+                if (originBase) {
+                  resolvedRemoteUrl = new URL(resolvedRemoteUrl, originBase).toString();
+                }
+              }
               uploaded = {
                 mediaId: json.mediaId,
-                mediaUrl: json.mediaUrl,
+                mediaUrl: resolvedRemoteUrl,
                 mimeType: json.mimeType || cleanMime,
               };
             }
           }
         } catch {
-          // Fallback to Cloud Firestore chunked upload below
+          // Fall through to error handling below
         }
       }
 
-      // Automatic Cloud Firestore fallback (works on APK & offline-tolerant hosts)
       if (!uploaded) {
         uploaded = await uploadMediaToCloud({
           channelCode: roomCode,
@@ -1666,6 +2000,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       }
 
       const msgId = generateUuid();
+      const replyTarget = replyingToRef.current ? buildReplyTarget(replyingToRef.current) : undefined;
+      setReplyingTo(null);
       const chatMsg: ChatMessage = {
         id: msgId,
         roomCode,
@@ -1677,6 +2013,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         mimeType: uploaded.mimeType,
         caption: payload.caption || undefined,
         durationSec: payload.durationSec,
+        ...(replyTarget ? { replyTo: replyTarget } : {}),
         vanish: payload.vanish,
         createdAt: Date.now(),
         seenBy: [effectiveGuestId],
@@ -1991,6 +2328,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     setShowClearModal(false);
     const snapshotMsgs = messagesRef.current;
     setMessages([]);
+    setReplyingTo(null);
     setActiveSnap(null);
     if (!roomCode) return;
 
@@ -2167,6 +2505,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       setRoomCodeInput('');
       setMembers([]);
       setMessages([]);
+      setReplyingTo(null);
       setTypingUsers({});
       setActiveSnap(null);
       setJoinError(null);
@@ -2363,13 +2702,15 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   }
 
   return (
-    <div className="h-full min-h-0 flex flex-col bg-black text-white pt-[env(safe-area-inset-top)] transition-colors duration-300">
-      {/* Clean Single-Row Chat Header */}
-      <header
-        className={`shrink-0 h-14 flex items-center justify-between gap-2 px-3 border-b ${
-          vanishMode ? 'bg-black border-violet-500/35' : 'bg-black border-white/10'
-        }`}
-      >
+    <div className="h-full min-h-0 overflow-hidden flex flex-col bg-black text-white pt-[env(safe-area-inset-top)] transition-colors duration-300">
+      {/* Sticky/Fixed Top Chrome: Channel Header, Members Strip & Vanish Banner */}
+      <div className="shrink-0 sticky top-0 z-20 bg-black">
+        {/* Clean Single-Row Chat Header */}
+        <header
+          className={`h-14 flex items-center justify-between gap-2 px-3 border-b ${
+            vanishMode ? 'bg-black border-violet-500/35' : 'bg-black border-white/10'
+          }`}
+        >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <button
             onClick={onExitToLudo}
@@ -2447,6 +2788,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 type="button"
                 onClick={() => {
                   setJoinError(null);
+                  setReplyingTo(null);
                   setRoomCode('');
                   setJoinedRoom(false);
                 }}
@@ -2564,7 +2906,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         <button
           type="button"
           onClick={() => setShowVanishModal(true)}
-          className="shrink-0 w-full bg-violet-950/70 border-b border-violet-500/30 px-4 py-1.5 flex items-center justify-center gap-2 text-xs text-violet-200 hover:bg-violet-950/90 transition"
+          className="w-full bg-violet-950/70 border-b border-violet-500/30 px-4 py-1.5 flex items-center justify-center gap-2 text-xs text-violet-200 hover:bg-violet-950/90 transition"
         >
           <EyeOff className="w-3.5 h-3.5 text-violet-300 shrink-0" />
           <span>
@@ -2575,9 +2917,10 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           </span>
         </button>
       )}
+      </div>
 
       {/* Messages Feed */}
-      <main className="flex-1 overflow-y-auto px-3.5 py-4 space-y-3 max-w-3xl w-full mx-auto">
+      <main className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain px-3.5 py-4 space-y-3 max-w-3xl w-full mx-auto">
         {messages.length === 0 && (
           <div className="h-full flex flex-col items-center justify-center text-center py-12 space-y-3">
             <div className="w-14 h-14 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center">
@@ -2616,10 +2959,47 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           const isSeenByOther = seenByOthersCount > 0;
           const accent = getSenderAccent(m.senderId);
 
+          const renderQuotedReply = (onDarkCard = false) => {
+            if (!m.replyTo) return null;
+            return (
+              <button
+                type="button"
+                data-no-swipe="true"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  scrollToMessage(m.replyTo!.id);
+                }}
+                className={`w-full text-left mb-1.5 px-2.5 py-1.5 rounded-xl border-l-2 transition flex flex-col gap-0.5 ${
+                  onDarkCard
+                    ? 'bg-black/55 border-indigo-400 hover:bg-black/70'
+                    : isMe
+                    ? 'bg-black/25 border-white/75 hover:bg-black/35'
+                    : 'bg-white/[0.07] border-indigo-400 hover:bg-white/[0.12]'
+                }`}
+              >
+                <span className="text-[10px] font-bold text-indigo-200 truncate">
+                  {m.replyTo.senderId === effectiveGuestId ? 'You' : m.replyTo.senderName}
+                </span>
+                <span className="text-[11px] text-white/80 line-clamp-2 break-words">
+                  {m.replyTo.preview}
+                </span>
+              </button>
+            );
+          };
+
           return (
-            <div
+            <SwipeableMessageRow
               key={m.id}
-              className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}
+              isMe={isMe}
+              highlighted={highlightedMsgId === m.id}
+              onReply={() => startReplyToMessage(m)}
+              rowRef={(el) => {
+                if (el) {
+                  messageRowRefs.current[m.id] = el;
+                } else {
+                  delete messageRowRefs.current[m.id];
+                }
+              }}
             >
               <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mb-1 px-1">
                 <span className={isMe ? 'text-slate-300 font-semibold' : `${accent.name} font-semibold`}>
@@ -2635,6 +3015,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                     </span>
                   </>
                 )}
+                <button
+                  type="button"
+                  data-no-swipe="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    startReplyToMessage(m);
+                  }}
+                  aria-label="Reply to message"
+                  title="Reply"
+                  className="hidden sm:inline-flex opacity-0 group-hover:opacity-100 items-center gap-0.5 px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-slate-200 transition"
+                >
+                  <Reply className="w-2.5 h-2.5" />
+                  <span>Reply</span>
+                </button>
               </div>
 
               {m.type === 'text' ? (
@@ -2649,38 +3043,42 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                       : `bg-[#141414] border ${accent.border} text-slate-100`
                   }`}
                 >
-                  {m.text}
+                  {renderQuotedReply()}
+                  <div>{m.text}</div>
                 </div>
               ) : m.vanish && !isMe ? (
                 /* Tap-to-view Vanish Snap Card */
-                <button
-                  onClick={() => handleOpenSnap(m)}
-                  className="px-4 py-3 rounded-2xl bg-gradient-to-r from-violet-600 to-fuchsia-600 border border-violet-300/40 text-white flex items-center gap-2.5 shadow-lg active:scale-95 transition"
-                >
-                  {m.type === 'video' ? (
-                    <Video className="w-5 h-5" />
-                  ) : m.type === 'voice' ? (
-                    <Mic className="w-5 h-5" />
-                  ) : (
-                    <Camera className="w-5 h-5" />
-                  )}
-                  <div className="text-left">
-                    <div className="text-xs font-bold">
-                      {m.type === 'video'
-                        ? 'Tap to view Video Snap'
-                        : m.type === 'voice'
-                        ? `Tap to listen Voice (${m.durationSec || 0}s)`
-                        : 'Tap to view Photo Snap'}
+                <div className="max-w-[82%] flex flex-col">
+                  {m.replyTo && renderQuotedReply(true)}
+                  <button
+                    onClick={() => handleOpenSnap(m)}
+                    className="px-4 py-3 rounded-2xl bg-gradient-to-r from-violet-600 to-fuchsia-600 border border-violet-300/40 text-white flex items-center gap-2.5 shadow-lg active:scale-95 transition"
+                  >
+                    {m.type === 'video' ? (
+                      <Video className="w-5 h-5" />
+                    ) : m.type === 'voice' ? (
+                      <Mic className="w-5 h-5" />
+                    ) : (
+                      <Camera className="w-5 h-5" />
+                    )}
+                    <div className="text-left">
+                      <div className="text-xs font-bold">
+                        {m.type === 'video'
+                          ? 'Tap to view Video Snap'
+                          : m.type === 'voice'
+                          ? `Tap to listen Voice (${m.durationSec || 0}s)`
+                          : 'Tap to view Photo Snap'}
+                      </div>
+                      <div className="text-[10px] text-white/80">
+                        {m.type === 'voice' ? 'Disappears after listening' : 'Disappears after viewing'}
+                      </div>
                     </div>
-                    <div className="text-[10px] text-white/80">
-                      {m.type === 'voice' ? 'Disappears after listening' : 'Disappears after viewing'}
-                    </div>
-                  </div>
-                </button>
+                  </button>
+                </div>
               ) : m.type === 'voice' ? (
                 /* Voice Message Bubble */
                 <div
-                  className={`px-3 py-2.5 rounded-2xl border shadow-md flex items-center gap-2.5 max-w-[85%] ${
+                  className={`px-3 py-2.5 rounded-2xl border shadow-md flex flex-col gap-1.5 max-w-[85%] ${
                     m.vanish
                       ? 'bg-violet-950/90 border-violet-400/50 border-dashed'
                       : isMe
@@ -2688,17 +3086,20 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                       : 'bg-[#141414] border-white/15'
                   }`}
                 >
-                  <div className="w-8 h-8 rounded-full bg-white/15 flex items-center justify-center shrink-0">
-                    <Mic className="w-4 h-4 text-emerald-300" />
-                  </div>
-                  <div className="min-w-0 flex flex-col gap-1">
-                    <CloudAudio mediaUrl={m.mediaUrl} className="h-8 w-44 sm:w-52" />
-                    {typeof m.durationSec === 'number' && (
-                      <span className="text-[10px] font-mono-num text-white/75">
-                        Voice · {Math.floor(m.durationSec / 60)}:
-                        {String(m.durationSec % 60).padStart(2, '0')}
-                      </span>
-                    )}
+                  {renderQuotedReply()}
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-full bg-white/15 flex items-center justify-center shrink-0">
+                      <Mic className="w-4 h-4 text-emerald-300" />
+                    </div>
+                    <div className="min-w-0 flex flex-col gap-1">
+                      <CloudAudio mediaUrl={m.mediaUrl} className="h-8 w-44 sm:w-52" />
+                      {typeof m.durationSec === 'number' && (
+                        <span className="text-[10px] font-mono-num text-white/75">
+                          Voice · {Math.floor(m.durationSec / 60)}:
+                          {String(m.durationSec % 60).padStart(2, '0')}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -2707,32 +3108,38 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   onClick={() => handleOpenSnap(m)}
                   className="relative max-w-[72%] rounded-2xl overflow-hidden bg-black/50 border border-white/15 cursor-pointer shadow-lg"
                 >
-                  {m.type === 'photo' ? (
-                    <CloudPhoto
-                      mediaUrl={m.mediaUrl}
-                      alt={m.caption || 'Photo snap'}
-                      className="max-h-72 w-full object-cover"
-                    />
-                  ) : (
-                    <CloudVideoThumbnail
-                      mediaUrl={m.mediaUrl}
-                      durationSec={m.durationSec}
-                    />
+                  {m.replyTo && (
+                    <div className="px-2 pt-2 bg-black/60">{renderQuotedReply(true)}</div>
                   )}
-                  <button
-                    type="button"
-                    onClick={(e) => void handleDownloadMedia(m, e)}
-                    disabled={downloadingMediaId === m.id}
-                    aria-label={m.type === 'video' ? 'Download video' : 'Download photo'}
-                    title={m.type === 'video' ? 'Download video' : 'Download photo'}
-                    className="absolute bottom-2 right-2 w-8 h-8 rounded-full bg-black/75 hover:bg-black border border-white/25 text-white flex items-center justify-center shadow-lg transition active:scale-95 disabled:opacity-60 z-10"
-                  >
-                    {downloadingMediaId === m.id ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <div className="relative">
+                    {m.type === 'photo' ? (
+                      <CloudPhoto
+                        mediaUrl={m.mediaUrl}
+                        alt={m.caption || 'Photo snap'}
+                        className="max-h-72 w-full object-cover"
+                      />
                     ) : (
-                      <Download className="w-3.5 h-3.5" />
+                      <CloudVideoThumbnail
+                        mediaUrl={m.mediaUrl}
+                        durationSec={m.durationSec}
+                      />
                     )}
-                  </button>
+                    <button
+                      type="button"
+                      data-no-swipe="true"
+                      onClick={(e) => void handleDownloadMedia(m, e)}
+                      disabled={downloadingMediaId === m.id}
+                      aria-label={m.type === 'video' ? 'Download video' : 'Download photo'}
+                      title={m.type === 'video' ? 'Download video' : 'Download photo'}
+                      className="absolute bottom-2 right-2 w-8 h-8 rounded-full bg-black/75 hover:bg-black border border-white/25 text-white flex items-center justify-center shadow-lg transition active:scale-95 disabled:opacity-60 z-10"
+                    >
+                      {downloadingMediaId === m.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
                   {m.caption && (
                     <div className="px-3 py-2 pr-12 text-xs text-white/90 bg-black/40">{m.caption}</div>
                   )}
@@ -2751,7 +3158,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   </span>
                 </div>
               )}
-            </div>
+            </SwipeableMessageRow>
           );
         })}
 
@@ -2783,6 +3190,37 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         onChange={(e) => void handleGalleryFileSelected(e)}
         className="hidden"
       />
+
+      {/* Active Swipe-to-Reply Preview Bar */}
+      {replyingTo && !isRecordingVoice && (
+        <div
+          className={`shrink-0 px-3 pt-2 pb-1.5 border-t max-w-3xl w-full mx-auto flex items-center justify-between gap-2 ${
+            vanishMode ? 'bg-[#090414] border-violet-500/35' : 'bg-[#0a0a0a] border-white/10'
+          }`}
+        >
+          <div className="min-w-0 flex-1 pl-2.5 border-l-2 border-indigo-400">
+            <div className="text-[11px] font-bold text-indigo-300 flex items-center gap-1 truncate">
+              <Reply className="w-3 h-3 shrink-0" />
+              <span>
+                Replying to{' '}
+                {replyingTo.senderId === effectiveGuestId ? 'Yourself' : replyingTo.senderName}
+              </span>
+            </div>
+            <div className="text-xs text-slate-300 truncate mt-0.5">
+              {buildReplyTarget(replyingTo).preview}
+            </div>
+          </div>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setReplyingTo(null)}
+            aria-label="Cancel reply"
+            className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-slate-300 flex items-center justify-center shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Bottom Chat Composer: Camera, Gallery Pic/Video, Text, Voice Mic */}
       {isRecordingVoice ? (
@@ -2851,32 +3289,47 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           </button>
 
           <input
+            ref={textInputRef}
             value={textInput}
             onChange={(e) => handleTyping(e.target.value)}
-            placeholder={vanishMode ? 'Vanishing message...' : 'Message...'}
+            enterKeyHint="send"
+            placeholder={
+              replyingTo
+                ? `Reply to ${
+                    replyingTo.senderId === effectiveGuestId ? 'yourself' : replyingTo.senderName
+                  }...`
+                : vanishMode
+                ? 'Vanishing message...'
+                : 'Message...'
+            }
             className="flex-1 min-w-0 h-10 px-3.5 rounded-2xl bg-black/35 border border-white/10 text-sm text-white placeholder:text-slate-400 focus:outline-none focus:border-indigo-400"
           />
 
-          {textInput.trim() ? (
-            <button
-              type="submit"
-              aria-label="Send Message"
-              className="w-10 h-10 rounded-full bg-indigo-500 hover:bg-indigo-600 text-white flex items-center justify-center shrink-0 transition"
-            >
-              <Send className="w-4 h-4" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={uploadingMedia}
-              onClick={() => void startVoiceRecording()}
-              aria-label="Record Voice Message"
-              title="Voice Message"
-              className="w-10 h-10 rounded-full bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 flex items-center justify-center shrink-0 shadow-md active:scale-95 transition"
-            >
-              <Mic className="w-4 h-4" />
-            </button>
-          )}
+          <button
+            type="button"
+            tabIndex={-1}
+            disabled={!textInput.trim() && uploadingMedia}
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => {
+              if (textInput.trim()) e.preventDefault();
+            }}
+            onClick={() => {
+              if (textInput.trim()) {
+                void sendTextMessage();
+              } else {
+                void startVoiceRecording();
+              }
+            }}
+            aria-label={textInput.trim() ? 'Send Message' : 'Record Voice Message'}
+            title={textInput.trim() ? 'Send Message' : 'Voice Message'}
+            className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-50 ${
+              textInput.trim()
+                ? 'bg-indigo-500 hover:bg-indigo-600 text-white'
+                : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-md'
+            }`}
+          >
+            {textInput.trim() ? <Send className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+          </button>
         </form>
       )}
 

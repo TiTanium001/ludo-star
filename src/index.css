@@ -7,9 +7,17 @@
     --font-mono: 'JetBrains Mono', monospace;
   }
 
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
   body {
     font-family: var(--font-sans);
-    overscroll-behavior-y: contain;
+    overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
   }
 }

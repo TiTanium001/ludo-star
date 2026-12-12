@@ -545,6 +545,59 @@ public class MainActivity extends BridgeActivity {
                 return false;
             }
         }
+
+        @JavascriptInterface
+        public String cacheVideoFile(String dataUrl, String fileName) {
+            if (dataUrl == null || dataUrl.isEmpty()) return null;
+            try {
+                String base64Part = dataUrl;
+                int commaIdx = dataUrl.indexOf(',');
+                if (commaIdx >= 0) {
+                    base64Part = dataUrl.substring(commaIdx + 1);
+                }
+                byte[] bytes = Base64.decode(base64Part, Base64.DEFAULT);
+                if (bytes == null || bytes.length == 0) return null;
+
+                File cacheDir = new File(getCacheDir(), "chat_media");
+                if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+                    return null;
+                }
+
+                File[] existing = cacheDir.listFiles();
+                if (existing != null && existing.length > 6) {
+                    Arrays.sort(existing, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+                    for (int i = 0; i < existing.length - 6; i++) {
+                        try {
+                            existing[i].delete();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+
+                String rawName = (fileName == null || fileName.trim().isEmpty())
+                        ? ("snap_" + System.currentTimeMillis() + ".mp4")
+                        : fileName.replaceAll("[^a-zA-Z0-9._-]", "_");
+                String lower = rawName.toLowerCase();
+                if (!lower.endsWith(".mp4")
+                        && !lower.endsWith(".webm")
+                        && !lower.endsWith(".mov")
+                        && !lower.endsWith(".m4v")
+                        && !lower.endsWith(".3gp")
+                        && !lower.endsWith(".mkv")) {
+                    rawName = rawName + ".mp4";
+                }
+
+                File outFile = new File(cacheDir, rawName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
+
+                return "/_capacitor_file_" + outFile.getAbsolutePath();
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
     }
 
     private void handleWebPermissionRequest(final PermissionRequest request) {

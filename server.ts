@@ -566,7 +566,8 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Origin', '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Session-Token,X-Room-Code,X-Mime-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Session-Token,X-Room-Code,X-Mime-Type,Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range,Accept-Ranges,Content-Length,Content-Type');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -1216,6 +1217,7 @@ async function startServer() {
     const range = req.headers.range;
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 
     if (range) {
       const parts = range.replace(/bytes=/, '').split('-');
