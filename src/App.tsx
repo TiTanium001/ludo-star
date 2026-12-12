@@ -13,6 +13,7 @@ import {
   subscribeToChannelRealtime,
 } from './utils/cloudChat';
 import {
+  consumeNativePendingOpenChat,
   isNativeAndroid,
   setNativeChatScreenActive,
   syncNativeNotificationConfig,
@@ -29,6 +30,8 @@ interface StoredNotifConfig {
   chatPreview?: boolean;
   notifyOnline?: boolean;
   vibration?: boolean;
+  stayInChat?: boolean;
+  openChatOnLaunch?: boolean;
 }
 
 function readStoredNotifConfig(): StoredNotifConfig {
@@ -250,9 +253,80 @@ export default function App() {
     notifCfg.vibration,
   ]);
 
-  // Immediately return to the Ludo Star home screen whenever the user exits/backgrounds the app
+  // Direct-open Private Chat on APK only (strictly OFF by default; Web ALWAYS stays discreet & returns to Home)
+  useEffect(() => {
+    const enterChatIfUnlocked = () => {
+      setGlobalAlert(null);
+      setScreen((cur) => {
+        if (cur === 'private_chat') {
+          return cur;
+        }
+        if (isChatPinRequired()) {
+          setShowPinGate(true);
+          return cur;
+        }
+        setShowPinGate(false);
+        return 'private_chat';
+      });
+    };
+
+    const tryOpenChatOnLaunchOrNotification = (fromNotificationEvent = false) => {
+      const pendingNative = consumeNativePendingOpenChat();
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.has('openChat')) {
+        params.delete('openChat');
+        const nextQs = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQs ? `?${nextQs}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+
+      // Strictly APK-only: web browsers always stay on Ludo Home until manual secret hold
+      if (!isNativeAndroid()) {
+        return;
+      }
+
+      const cfg = readStoredNotifConfig();
+      const shouldOpenFromLaunch = !fromNotificationEvent && Boolean(cfg.openChatOnLaunch);
+      const shouldOpenFromNotif =
+        (fromNotificationEvent || pendingNative) && Boolean(cfg.stayInChat);
+
+      if (shouldOpenFromLaunch || shouldOpenFromNotif) {
+        enterChatIfUnlocked();
+      }
+    };
+
+    // Check APK cold-start launch preference or pending notification intent
+    tryOpenChatOnLaunchOrNotification(false);
+
+    const onOpenChatEvent = () => tryOpenChatOnLaunchOrNotification(true);
+    const onNativeResume = () => {
+      if (!isNativeAndroid()) return;
+      const pendingNative = consumeNativePendingOpenChat();
+      const cfg = readStoredNotifConfig();
+      if ((pendingNative && cfg.stayInChat) || cfg.openChatOnLaunch) {
+        enterChatIfUnlocked();
+      }
+    };
+
+    window.addEventListener('ludostar:open-chat-from-notification', onOpenChatEvent);
+    window.addEventListener('ludostar:native-resume', onNativeResume);
+
+    return () => {
+      window.removeEventListener('ludostar:open-chat-from-notification', onOpenChatEvent);
+      window.removeEventListener('ludostar:native-resume', onNativeResume);
+    };
+  }, []);
+
+  // Return to Ludo Star Home on background/exit (ALWAYS on Web; on APK unless stayInChat/openChatOnLaunch is ON)
   useEffect(() => {
     const returnToHome = () => {
+      if (isNativeAndroid()) {
+        const cfg = readStoredNotifConfig();
+        if (cfg.stayInChat || cfg.openChatOnLaunch) {
+          return;
+        }
+      }
       setShowPinGate(false);
       setScreen('login');
     };

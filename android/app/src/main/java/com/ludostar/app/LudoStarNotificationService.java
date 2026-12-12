@@ -109,6 +109,10 @@ public class LudoStarNotificationService extends Service {
     private void startAsForeground() {
         Intent launchIntent = new Intent(this, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        JSONObject cfg = loadConfig(this);
+        if (cfg != null && cfg.optBoolean("stayInChat", false)) {
+            launchIntent.putExtra("open_chat", true);
+        }
         PendingIntent pendingIntent = PendingIntent.getActivity(
                 this,
                 0,
@@ -234,6 +238,7 @@ public class LudoStarNotificationService extends Service {
 
         Intent launchIntent = new Intent(ctx, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        launchIntent.putExtra("open_chat", true);
         PendingIntent pi = PendingIntent.getActivity(
                 ctx,
                 notifId,

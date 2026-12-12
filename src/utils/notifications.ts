@@ -12,6 +12,8 @@ export interface LudoNativeBridge {
   openAppDetailsSettings: () => void;
   isBackgroundServiceRunning: () => boolean;
   setChatScreenActive: (active: boolean) => void;
+  consumePendingOpenChat?: () => boolean;
+  saveMediaToDownloads?: (dataUrl: string, fileName: string, mimeType: string) => boolean;
   updateNotificationConfig: (jsonConfig: string) => void;
   sendTestNotification: (title: string, body: string, vibrate: boolean) => void;
 }
@@ -68,6 +70,8 @@ export function syncNativeNotificationConfig(overrides?: {
   notifyOnline?: boolean;
   panelNotification?: boolean;
   vibration?: boolean;
+  stayInChat?: boolean;
+  openChatOnLaunch?: boolean;
 }) {
   if (!isNativeAndroid() || !window.LudoNative) return;
   const saved = getStoredChatProfile();
@@ -122,6 +126,14 @@ export function syncNativeNotificationConfig(overrides?: {
       overrides?.vibration !== undefined
         ? overrides.vibration
         : saved.vibration !== false,
+    stayInChat:
+      overrides?.stayInChat !== undefined
+        ? overrides.stayInChat
+        : Boolean(saved.stayInChat),
+    openChatOnLaunch:
+      overrides?.openChatOnLaunch !== undefined
+        ? overrides.openChatOnLaunch
+        : Boolean(saved.openChatOnLaunch),
     firebaseProjectId: firebaseConfig.projectId,
     firestoreDatabaseId: firebaseConfig.firestoreDatabaseId || '(default)',
     firebaseApiKey: firebaseConfig.apiKey,
@@ -140,6 +152,28 @@ export function setNativeChatScreenActive(active: boolean) {
     window.LudoNative.setChatScreenActive(active);
   } catch {
     // ignore
+  }
+}
+
+export function consumeNativePendingOpenChat(): boolean {
+  if (!isNativeAndroid() || !window.LudoNative) return false;
+  try {
+    return Boolean(window.LudoNative.consumePendingOpenChat?.());
+  } catch {
+    return false;
+  }
+}
+
+export function saveNativeMediaToDownloads(
+  dataUrl: string,
+  fileName: string,
+  mimeType: string
+): boolean {
+  if (!isNativeAndroid() || !window.LudoNative?.saveMediaToDownloads) return false;
+  try {
+    return Boolean(window.LudoNative.saveMediaToDownloads(dataUrl, fileName, mimeType));
+  } catch {
+    return false;
   }
 }
 
@@ -386,6 +420,8 @@ export async function updatePushPreferences(params: {
   notifyOnline?: boolean;
   panelNotification?: boolean;
   vibration?: boolean;
+  stayInChat?: boolean;
+  openChatOnLaunch?: boolean;
 }) {
   if (isNativeAndroid()) {
     syncNativeNotificationConfig(params);
@@ -504,7 +540,12 @@ export async function showLocalBackgroundNotification(
         return;
       }
     }
-    new Notification(title, { body, icon: '/pwa-192x192.png' });
+    const notif = new Notification(title, { body, icon: '/pwa-192x192.png' });
+    notif.onclick = () => {
+      window.focus();
+      window.dispatchEvent(new CustomEvent('ludostar:open-chat-from-notification'));
+      notif.close();
+    };
   } catch {
     // ignore inside restricted iframes
   }

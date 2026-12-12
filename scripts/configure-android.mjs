@@ -46,11 +46,26 @@ if (missingPerms.length > 0) {
   );
 }
 
+if (!manifest.includes('android.permission.WRITE_EXTERNAL_STORAGE')) {
+  manifest = manifest.replace(
+    /<application\b/,
+    `    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n\n    <application`
+  );
+}
+
 // Allow hardware camera/mic to be optional so devices/emulators without camera can still install
 if (!manifest.includes('android.hardware.camera')) {
   manifest = manifest.replace(
     /<application\b/,
     `    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.microphone" android:required="false" />\n\n    <application`
+  );
+}
+
+// Ensure hardware acceleration is enabled on <application> for smooth WebView video playback
+if (!manifest.includes('android:hardwareAccelerated=')) {
+  manifest = manifest.replace(
+    /<application\b/,
+    '<application\n        android:hardwareAccelerated="true"'
   );
 }
 
@@ -234,6 +249,10 @@ public class LudoStarNotificationService extends Service {
     private void startAsForeground() {
         Intent launchIntent = new Intent(this, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        JSONObject cfg = loadConfig(this);
+        if (cfg != null && cfg.optBoolean("stayInChat", false)) {
+            launchIntent.putExtra("open_chat", true);
+        }
         PendingIntent pendingIntent = PendingIntent.getActivity(
                 this,
                 0,
@@ -359,6 +378,7 @@ public class LudoStarNotificationService extends Service {
 
         Intent launchIntent = new Intent(ctx, MainActivity.class);
         launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        launchIntent.putExtra("open_chat", true);
         PendingIntent pi = PendingIntent.getActivity(
                 ctx,
                 notifId,
@@ -901,16 +921,24 @@ const mainActivityPath = path.join(javaPkgDir, 'MainActivity.java');
 const mainActivitySource = `package com.ludostar.app;
 
 import android.Manifest;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.Base64;
+import android.view.View;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebSettings;
@@ -921,6 +949,9 @@ import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -934,6 +965,7 @@ public class MainActivity extends BridgeActivity {
     private static final String KEY_ASKED_BATTERY_OPT = "asked_battery_opt";
     private PermissionRequest pendingWebPermissionRequest;
     private boolean startupPromptTriggered = false;
+    private volatile boolean pendingOpenChat = false;
 
     public static volatile boolean isAppInForeground = false;
     public static volatile boolean isChatScreenVisible = false;
@@ -953,8 +985,40 @@ public class MainActivity extends BridgeActivity {
                 public void onPermissionRequest(final PermissionRequest request) {
                     handleWebPermissionRequest(request);
                 }
+
+                @Override
+                public Bitmap getDefaultVideoPoster() {
+                    return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+                }
             });
             webView.postDelayed(this::promptStartupPermissionsIfNeeded, 750);
+        }
+
+        handleIncomingIntent(getIntent());
+    }
+
+    @Override
+    public void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingIntent(intent);
+    }
+
+    private void handleIncomingIntent(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("open_chat", false)) {
+            return;
+        }
+        intent.removeExtra("open_chat");
+        JSONObject cfg = LudoStarNotificationService.loadConfig(this);
+        if (cfg != null && cfg.optBoolean("stayInChat", false)) {
+            pendingOpenChat = true;
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                final WebView webView = this.bridge.getWebView();
+                runOnUiThread(() -> webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('ludostar:open-chat-from-notification'));",
+                        null
+                ));
+            }
         }
     }
 
@@ -1032,7 +1096,10 @@ public class MainActivity extends BridgeActivity {
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
+        settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
     }
 
     private String resolveNotificationPermissionState() {
@@ -1233,6 +1300,13 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public boolean consumePendingOpenChat() {
+            boolean current = pendingOpenChat;
+            pendingOpenChat = false;
+            return current;
+        }
+
+        @JavascriptInterface
         public void updateNotificationConfig(String jsonConfig) {
             if (jsonConfig == null || jsonConfig.isEmpty()) return;
             SharedPreferences prefs = getSharedPreferences(
@@ -1285,6 +1359,111 @@ public class MainActivity extends BridgeActivity {
                     (body == null || body.isEmpty()) ? "Chat notifications active 24/7" : body,
                     vibrate
             );
+        }
+
+        @JavascriptInterface
+        public boolean saveMediaToDownloads(String dataUrl, String fileName, String mimeType) {
+            if (dataUrl == null || dataUrl.isEmpty()) return false;
+            try {
+                String base64Part = dataUrl;
+                int commaIdx = dataUrl.indexOf(',');
+                if (commaIdx >= 0) {
+                    base64Part = dataUrl.substring(commaIdx + 1);
+                }
+                byte[] bytes = Base64.decode(base64Part, Base64.DEFAULT);
+                if (bytes == null || bytes.length == 0) return false;
+
+                String safeName = (fileName == null || fileName.trim().isEmpty())
+                        ? ("LudoStar_" + System.currentTimeMillis() + ".jpg")
+                        : fileName.replaceAll("[^a-zA-Z0-9._-]", "_");
+                String safeMime = (mimeType == null || mimeType.trim().isEmpty())
+                        ? "application/octet-stream"
+                        : mimeType.split(";")[0].trim();
+
+                boolean isImage = safeMime.startsWith("image/");
+                boolean isVideo = safeMime.startsWith("video/");
+                boolean isAudio = safeMime.startsWith("audio/");
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
+                    String relDir = isImage
+                            ? (Environment.DIRECTORY_PICTURES + "/LudoStar")
+                            : isVideo
+                            ? (Environment.DIRECTORY_MOVIES + "/LudoStar")
+                            : isAudio
+                            ? (Environment.DIRECTORY_MUSIC + "/LudoStar")
+                            : (Environment.DIRECTORY_DOWNLOADS + "/LudoStar");
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, relDir);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                    Uri collection = isImage
+                            ? MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                            : isVideo
+                            ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                            : isAudio
+                            ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                            : MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+
+                    Uri itemUri = resolver.insert(collection, values);
+                    if (itemUri == null) return false;
+
+                    try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                        if (os == null) {
+                            resolver.delete(itemUri, null, null);
+                            return false;
+                        }
+                        os.write(bytes);
+                        os.flush();
+                    } catch (Throwable writeErr) {
+                        resolver.delete(itemUri, null, null);
+                        return false;
+                    }
+
+                    ContentValues completed = new ContentValues();
+                    completed.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    resolver.update(itemUri, completed, null, null);
+                    return true;
+                }
+
+                String dirType = isImage
+                        ? Environment.DIRECTORY_PICTURES
+                        : isVideo
+                        ? Environment.DIRECTORY_MOVIES
+                        : Environment.DIRECTORY_DOWNLOADS;
+                boolean hasLegacyWritePerm = ContextCompat.checkSelfPermission(
+                        MainActivity.this,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED;
+
+                File baseDir = hasLegacyWritePerm
+                        ? Environment.getExternalStoragePublicDirectory(dirType)
+                        : getExternalFilesDir(dirType);
+                if (baseDir == null) return false;
+
+                File targetDir = new File(baseDir, "LudoStar");
+                if (!targetDir.exists() && !targetDir.mkdirs()) {
+                    return false;
+                }
+
+                File outFile = new File(targetDir, safeName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
+
+                MediaScannerConnection.scanFile(
+                        MainActivity.this,
+                        new String[]{outFile.getAbsolutePath()},
+                        new String[]{safeMime},
+                        null
+                );
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
         }
     }
 

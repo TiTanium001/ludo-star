@@ -25,7 +25,36 @@ const FIRESTORE_CHUNK_RAW_BYTES = 380 * 1024; // ~507KB base64 per chunk, well b
 const MAX_FIRESTORE_MEDIA_BYTES = 10 * 1024 * 1024; // 10MB fallback cap
 
 const cloudMediaObjectUrlCache = new Map<string, string>();
+const cloudMediaBlobCache = new Map<string, Blob>();
+const cloudMediaDataUrlCache = new Map<string, string>();
 const cloudMediaLoadingPromises = new Map<string, Promise<string>>();
+
+export type MediaKindHint = 'photo' | 'video' | 'voice';
+
+export function normalizePlayableMimeType(
+  rawMime?: string,
+  expectedKind?: MediaKindHint
+): string {
+  const clean = String(rawMime || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+
+  if (
+    clean === 'video/quicktime' ||
+    clean === 'video/x-m4v' ||
+    clean === 'video/mp4v-es'
+  ) {
+    return 'video/mp4';
+  }
+  if (clean && clean !== 'application/octet-stream') {
+    return clean;
+  }
+  if (expectedKind === 'video') return 'video/mp4';
+  if (expectedKind === 'voice') return 'audio/webm';
+  if (expectedKind === 'photo') return 'image/jpeg';
+  return clean || 'application/octet-stream';
+}
 
 export function normalizeChannelCode(raw: string): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
@@ -496,7 +525,10 @@ export async function uploadMediaToCloud(params: {
 
     const mediaUrl = `${FIRESTORE_MEDIA_PREFIX}${code}/${mediaId}`;
     // Pre-cache locally so sender plays instantly without re-downloading
-    const objectUrl = URL.createObjectURL(params.blob);
+    const cachedBlob =
+      params.blob.type === cleanMime ? params.blob : new Blob([bytes], { type: cleanMime });
+    const objectUrl = URL.createObjectURL(cachedBlob);
+    cloudMediaBlobCache.set(mediaUrl, cachedBlob);
     cloudMediaObjectUrlCache.set(mediaUrl, objectUrl);
 
     return { mediaId, mediaUrl, mimeType: cleanMime };
@@ -509,11 +541,41 @@ export function isFirestoreMediaUrl(url?: string): boolean {
   return Boolean(url && url.startsWith(FIRESTORE_MEDIA_PREFIX));
 }
 
-export async function resolveCloudMediaUrl(mediaUrl: string): Promise<string> {
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Failed to encode media data URL'));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error('FileReader error'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function resolveCloudMediaUrl(
+  mediaUrl: string,
+  expectedKind?: MediaKindHint
+): Promise<string> {
   if (!isFirestoreMediaUrl(mediaUrl)) {
     return mediaUrl;
   }
+  const existingBlob = cloudMediaBlobCache.get(mediaUrl);
   const cached = cloudMediaObjectUrlCache.get(mediaUrl);
+  if (cached && existingBlob) {
+    const fixedMime = normalizePlayableMimeType(existingBlob.type, expectedKind);
+    if (fixedMime === existingBlob.type) {
+      return cached;
+    }
+    const normalizedBlob = new Blob([existingBlob], { type: fixedMime });
+    const nextUrl = URL.createObjectURL(normalizedBlob);
+    cloudMediaBlobCache.set(mediaUrl, normalizedBlob);
+    cloudMediaObjectUrlCache.set(mediaUrl, nextUrl);
+    return nextUrl;
+  }
   if (cached) return cached;
 
   const inflight = cloudMediaLoadingPromises.get(mediaUrl);
@@ -530,7 +592,8 @@ export async function resolveCloudMediaUrl(mediaUrl: string): Promise<string> {
     if (!headerSnap.exists()) {
       throw new Error('Media expired or removed');
     }
-    const mimeType = String(headerSnap.data().mimeType || 'application/octet-stream');
+    const rawMime = String(headerSnap.data().mimeType || 'application/octet-stream');
+    const mimeType = normalizePlayableMimeType(rawMime, expectedKind);
 
     const chunksSnap = await getDocs(
       query(
@@ -558,6 +621,7 @@ export async function resolveCloudMediaUrl(mediaUrl: string): Promise<string> {
 
     const blob = new Blob([combined], { type: mimeType });
     const objectUrl = URL.createObjectURL(blob);
+    cloudMediaBlobCache.set(mediaUrl, blob);
     cloudMediaObjectUrlCache.set(mediaUrl, objectUrl);
     return objectUrl;
   })().finally(() => {
@@ -566,6 +630,58 @@ export async function resolveCloudMediaUrl(mediaUrl: string): Promise<string> {
 
   cloudMediaLoadingPromises.set(mediaUrl, task);
   return task;
+}
+
+export async function resolveCloudMediaBlob(
+  rawUrl?: string,
+  resolvedSrc?: string,
+  expectedKind: MediaKindHint = 'photo'
+): Promise<{ blob: Blob; mimeType: string }> {
+  if (!rawUrl && !resolvedSrc) {
+    throw new Error('Media URL unavailable');
+  }
+  let urlToLoad = rawUrl;
+  if (rawUrl && isFirestoreMediaUrl(rawUrl) && !cloudMediaBlobCache.has(rawUrl)) {
+    urlToLoad = await resolveCloudMediaUrl(rawUrl, expectedKind);
+  }
+  let blob = rawUrl ? cloudMediaBlobCache.get(rawUrl) : undefined;
+  if (!blob) {
+    const fetchTarget =
+      resolvedSrc || (urlToLoad && !isFirestoreMediaUrl(urlToLoad) ? urlToLoad : undefined);
+    if (!fetchTarget) {
+      throw new Error('Media data unavailable');
+    }
+    const res = await fetch(fetchTarget);
+    if (!res.ok) {
+      throw new Error('Could not download media');
+    }
+    blob = await res.blob();
+  }
+  const mimeType = normalizePlayableMimeType(blob.type, expectedKind);
+  const typedBlob = blob.type === mimeType ? blob : new Blob([blob], { type: mimeType });
+  return { blob: typedBlob, mimeType };
+}
+
+export async function getCloudMediaDataUrlFallback(
+  rawUrl?: string,
+  resolvedSrc?: string,
+  expectedKind: MediaKindHint = 'video'
+): Promise<string> {
+  const cacheKey = rawUrl || resolvedSrc || '';
+  if (cacheKey && cloudMediaDataUrlCache.has(cacheKey)) {
+    return cloudMediaDataUrlCache.get(cacheKey)!;
+  }
+
+  const { blob } = await resolveCloudMediaBlob(rawUrl, resolvedSrc, expectedKind);
+  if (blob.size === 0) {
+    throw new Error('Video data unavailable');
+  }
+
+  const dataUrl = await blobToDataUrl(blob);
+  if (cacheKey) {
+    cloudMediaDataUrlCache.set(cacheKey, dataUrl);
+  }
+  return dataUrl;
 }
 
 export async function deleteSingleCloudMedia(channelCode: string, mediaId: string): Promise<void> {

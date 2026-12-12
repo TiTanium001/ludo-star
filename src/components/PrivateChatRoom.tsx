@@ -7,6 +7,7 @@ import {
   Camera,
   Check,
   Copy,
+  Download,
   Eye,
   EyeOff,
   Ghost,
@@ -15,7 +16,10 @@ import {
   Loader2,
   Lock,
   LogOut,
+  MessageSquare,
   Mic,
+  Play,
+  RotateCcw,
   Send,
   Settings,
   Shield,
@@ -25,7 +29,11 @@ import {
   Users,
   Vibrate,
   Video,
+  Volume2,
+  VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { ChatMember, ChatMessage } from '../types';
 import { SnapchatCamera } from './SnapchatCamera';
@@ -45,6 +53,7 @@ import {
   openNativeNotificationChannelSettings,
   openNativeNotificationSettings,
   requestNativeBatteryUnrestricted,
+  saveNativeMediaToDownloads,
   showLocalBackgroundNotification,
   subscribeToBackgroundPush,
   syncNativeNotificationConfig,
@@ -60,12 +69,16 @@ import {
   deleteCloudMessages,
   deleteSingleCloudMedia,
   generateUuid,
+  getCloudMediaDataUrlFallback,
   isFirestoreMediaUrl,
   joinCloudChannel,
   leaveCloudChannel,
   markCloudMessagesSeen,
   MAX_CHANNEL_MEMBERS,
+  MediaKindHint,
   normalizeChannelCode,
+  normalizePlayableMimeType,
+  resolveCloudMediaBlob,
   resolveCloudMediaUrl,
   sanitizeDeviceGuestId,
   saveCloudMessage,
@@ -92,7 +105,7 @@ function getSenderAccent(senderId: string) {
   return SENDER_ACCENTS[hash % SENDER_ACCENTS.length];
 }
 
-function useResolvedMediaSrc(rawUrl?: string) {
+function useResolvedMediaSrc(rawUrl?: string, expectedKind?: MediaKindHint) {
   const [state, setState] = useState<{ src: string | undefined; loading: boolean; error: boolean }>(() => {
     if (!rawUrl) return { src: undefined, loading: false, error: false };
     if (!isFirestoreMediaUrl(rawUrl)) return { src: resolveMediaUrl(rawUrl), loading: false, error: false };
@@ -111,7 +124,7 @@ function useResolvedMediaSrc(rawUrl?: string) {
 
     let cancelled = false;
     setState({ src: undefined, loading: true, error: false });
-    resolveCloudMediaUrl(rawUrl)
+    resolveCloudMediaUrl(rawUrl, expectedKind)
       .then((blobUrl) => {
         if (!cancelled) setState({ src: blobUrl, loading: false, error: false });
       })
@@ -122,9 +135,102 @@ function useResolvedMediaSrc(rawUrl?: string) {
     return () => {
       cancelled = true;
     };
-  }, [rawUrl]);
+  }, [rawUrl, expectedKind]);
 
   return state;
+}
+
+const videoPosterCache = new Map<string, string>();
+let posterQueueTail: Promise<void> = Promise.resolve();
+
+function extractVideoPosterOnce(videoSrc: string): Promise<string | null> {
+  if (!videoSrc) return Promise.resolve(null);
+  const existing = videoPosterCache.get(videoSrc);
+  if (existing) return Promise.resolve(existing);
+
+  const job = new Promise<string | null>((resolve) => {
+    let settled = false;
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+
+    const cleanup = () => {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // ignore cleanup error
+      }
+    };
+
+    const finish = (poster: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timerId);
+      cleanup();
+      if (poster) {
+        videoPosterCache.set(videoSrc, poster);
+      }
+      resolve(poster);
+    };
+
+    const timerId = window.setTimeout(() => finish(null), 3500);
+
+    const capture = () => {
+      try {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) {
+          finish(null);
+          return;
+        }
+        const scale = Math.min(1, 360 / Math.max(vw, vh));
+        const cw = Math.max(2, Math.round(vw * scale));
+        const ch = Math.max(2, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(video, 0, 0, cw, ch);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        finish(dataUrl.startsWith('data:image/') ? dataUrl : null);
+      } catch {
+        finish(null);
+      }
+    };
+
+    video.onloadedmetadata = () => {
+      if (video.readyState >= 2) {
+        capture();
+        return;
+      }
+      try {
+        video.currentTime = Math.min(0.15, Math.max(0.01, (video.duration || 1) * 0.05));
+      } catch {
+        // wait for loadeddata
+      }
+    };
+    video.onseeked = capture;
+    video.onloadeddata = () => {
+      if (video.videoWidth > 0) capture();
+    };
+    video.onerror = () => finish(null);
+    video.src = videoSrc;
+  });
+
+  // Serialize poster extraction 1 at a time so Android hardware MediaCodec decoders are never exhausted
+  const queued = posterQueueTail.then(() => job);
+  posterQueueTail = queued.then(
+    () => undefined,
+    () => undefined
+  );
+  return queued;
 }
 
 const CloudPhoto: React.FC<{
@@ -132,7 +238,7 @@ const CloudPhoto: React.FC<{
   alt: string;
   className: string;
 }> = ({ mediaUrl, alt, className }) => {
-  const { src, loading, error } = useResolvedMediaSrc(mediaUrl);
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, 'photo');
   if (loading) {
     return (
       <div className="min-h-[140px] min-w-[180px] bg-zinc-900 flex items-center justify-center">
@@ -150,6 +256,308 @@ const CloudPhoto: React.FC<{
   return <img src={src} alt={alt} className={className} />;
 };
 
+function mimeToFileExt(mimeType: string, kindHint?: MediaKindHint): string {
+  const lower = (mimeType || '').toLowerCase();
+  if (lower.includes('video/webm')) return 'webm';
+  if (lower.includes('video/quicktime')) return 'mov';
+  if (lower.startsWith('video/')) return 'mp4';
+  if (lower.includes('image/png')) return 'png';
+  if (lower.includes('image/webp')) return 'webp';
+  if (lower.includes('image/gif')) return 'gif';
+  if (lower.startsWith('image/')) return 'jpg';
+  if (lower.includes('audio/ogg')) return 'ogg';
+  if (lower.includes('audio/webm')) return 'webm';
+  if (lower.startsWith('audio/')) return 'm4a';
+  if (kindHint === 'video') return 'mp4';
+  if (kindHint === 'voice') return 'm4a';
+  return 'jpg';
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string' && reader.result.startsWith('data:')) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Could not convert file for download.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Failed to read media file.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+const ZoomableCloudPhoto: React.FC<{
+  mediaUrl?: string;
+  alt: string;
+}> = ({ mediaUrl, alt }) => {
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, 'photo');
+  const [scale, setScale] = useState(1);
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const gestureRef = useRef<{
+    mode: 'none' | 'pan' | 'pinch';
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    startDist: number;
+    origScale: number;
+    lastTapAt: number;
+  }>({
+    mode: 'none',
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+    startDist: 0,
+    origScale: 1,
+    lastTapAt: 0,
+  });
+
+  useEffect(() => {
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
+  }, [mediaUrl]);
+
+  const applyScale = useCallback((nextScale: number) => {
+    const clamped = Math.min(4, Math.max(1, Number(nextScale.toFixed(2))));
+    setScale(clamped);
+    if (clamped <= 1) {
+      setOffset({ x: 0, y: 0 });
+    }
+  }, []);
+
+  if (loading) {
+    return (
+      <div className="min-h-[160px] min-w-[180px] flex items-center justify-center">
+        <Loader2 className="w-6 h-6 text-indigo-300 animate-spin" />
+      </div>
+    );
+  }
+
+  if (error || !src) {
+    return (
+      <div className="min-h-[120px] min-w-[160px] flex items-center justify-center px-4 text-xs text-slate-400">
+        Photo unavailable
+      </div>
+    );
+  }
+
+  const getTouchDist = (t1: React.Touch, t2: React.Touch) =>
+    Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+
+  return (
+    <div
+      className="relative w-full h-full flex items-center justify-center overflow-hidden touch-none select-none"
+      onWheel={(e) => {
+        e.preventDefault();
+        const delta = e.deltaY < 0 ? 0.35 : -0.35;
+        applyScale(scale + delta);
+      }}
+      onDoubleClick={() => {
+        if (scale > 1.05) {
+          applyScale(1);
+        } else {
+          setOffset({ x: 0, y: 0 });
+          setScale(2.5);
+        }
+      }}
+      onMouseDown={(e) => {
+        if (scale <= 1) return;
+        gestureRef.current.mode = 'pan';
+        gestureRef.current.startX = e.clientX;
+        gestureRef.current.startY = e.clientY;
+        gestureRef.current.origX = offset.x;
+        gestureRef.current.origY = offset.y;
+      }}
+      onMouseMove={(e) => {
+        if (gestureRef.current.mode !== 'pan' || scale <= 1) return;
+        setOffset({
+          x: gestureRef.current.origX + (e.clientX - gestureRef.current.startX),
+          y: gestureRef.current.origY + (e.clientY - gestureRef.current.startY),
+        });
+      }}
+      onMouseUp={() => {
+        gestureRef.current.mode = 'none';
+      }}
+      onMouseLeave={() => {
+        gestureRef.current.mode = 'none';
+      }}
+      onTouchStart={(e) => {
+        if (e.touches.length === 2) {
+          gestureRef.current.mode = 'pinch';
+          gestureRef.current.startDist = getTouchDist(e.touches[0], e.touches[1]);
+          gestureRef.current.origScale = scale;
+        } else if (e.touches.length === 1) {
+          const now = Date.now();
+          if (now - gestureRef.current.lastTapAt < 280) {
+            gestureRef.current.lastTapAt = 0;
+            if (scale > 1.05) {
+              applyScale(1);
+            } else {
+              setOffset({ x: 0, y: 0 });
+              setScale(2.5);
+            }
+            return;
+          }
+          gestureRef.current.lastTapAt = now;
+          if (scale > 1) {
+            gestureRef.current.mode = 'pan';
+            gestureRef.current.startX = e.touches[0].clientX;
+            gestureRef.current.startY = e.touches[0].clientY;
+            gestureRef.current.origX = offset.x;
+            gestureRef.current.origY = offset.y;
+          }
+        }
+      }}
+      onTouchMove={(e) => {
+        if (e.touches.length === 2 && gestureRef.current.mode === 'pinch') {
+          const dist = getTouchDist(e.touches[0], e.touches[1]);
+          if (gestureRef.current.startDist > 0) {
+            const ratio = dist / gestureRef.current.startDist;
+            applyScale(gestureRef.current.origScale * ratio);
+          }
+        } else if (e.touches.length === 1 && gestureRef.current.mode === 'pan' && scale > 1) {
+          setOffset({
+            x: gestureRef.current.origX + (e.touches[0].clientX - gestureRef.current.startX),
+            y: gestureRef.current.origY + (e.touches[0].clientY - gestureRef.current.startY),
+          });
+        }
+      }}
+      onTouchEnd={(e) => {
+        if (e.touches.length === 1 && scale > 1) {
+          gestureRef.current.mode = 'pan';
+          gestureRef.current.startX = e.touches[0].clientX;
+          gestureRef.current.startY = e.touches[0].clientY;
+          gestureRef.current.origX = offset.x;
+          gestureRef.current.origY = offset.y;
+        } else if (e.touches.length === 0) {
+          gestureRef.current.mode = 'none';
+        }
+      }}
+    >
+      <img
+        src={src}
+        alt={alt}
+        draggable={false}
+        style={{
+          transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+          transition: gestureRef.current.mode === 'none' ? 'transform 140ms ease-out' : 'none',
+        }}
+        className="max-h-full max-w-full object-contain pointer-events-none select-none"
+      />
+
+      <div
+        onClick={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-black/80 border border-white/20 text-white shadow-xl backdrop-blur-sm z-10"
+      >
+        <button
+          type="button"
+          onClick={() => applyScale(scale - 0.5)}
+          disabled={scale <= 1}
+          aria-label="Zoom out"
+          className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-35 flex items-center justify-center transition"
+        >
+          <ZoomOut className="w-4 h-4" />
+        </button>
+        <span className="min-w-[44px] text-center font-mono-num text-xs font-bold">
+          {scale.toFixed(1)}x
+        </span>
+        <button
+          type="button"
+          onClick={() => applyScale(scale + 0.5)}
+          disabled={scale >= 4}
+          aria-label="Zoom in"
+          className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-35 flex items-center justify-center transition"
+        >
+          <ZoomIn className="w-4 h-4" />
+        </button>
+        {scale > 1 && (
+          <button
+            type="button"
+            onClick={() => applyScale(1)}
+            className="px-2.5 h-8 rounded-lg bg-indigo-500/80 hover:bg-indigo-500 text-[11px] font-bold transition"
+          >
+            Reset
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const CloudVideoThumbnail: React.FC<{
+  mediaUrl?: string;
+  durationSec?: number;
+}> = ({ mediaUrl, durationSec }) => {
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, 'video');
+  const [poster, setPoster] = useState<string | null>(() =>
+    src ? videoPosterCache.get(src) || null : null
+  );
+
+  useEffect(() => {
+    if (!src) {
+      setPoster(null);
+      return;
+    }
+    const cached = videoPosterCache.get(src);
+    if (cached) {
+      setPoster(cached);
+      return;
+    }
+    let cancelled = false;
+    void extractVideoPosterOnce(src).then((thumb) => {
+      if (!cancelled && thumb) setPoster(thumb);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [src]);
+
+  return (
+    <div className="relative h-44 w-56 sm:w-64 bg-gradient-to-br from-zinc-900 via-[#151828] to-black flex items-center justify-center overflow-hidden">
+      {poster ? (
+        <img
+          src={poster}
+          alt="Video thumbnail"
+          className="w-full h-full object-cover"
+        />
+      ) : (
+        <div className="flex flex-col items-center gap-1.5 text-slate-400">
+          {loading ? (
+            <Loader2 className="w-6 h-6 text-indigo-300 animate-spin" />
+          ) : (
+            <Video className="w-7 h-7 text-rose-400/80" />
+          )}
+        </div>
+      )}
+
+      <div className="absolute inset-0 bg-black/35 flex items-center justify-center">
+        <div className="w-12 h-12 rounded-full bg-black/75 border border-white/25 flex items-center justify-center shadow-xl">
+          {error ? (
+            <Video className="w-5 h-5 text-slate-300" />
+          ) : (
+            <Play className="w-5 h-5 text-white fill-white ml-0.5" />
+          )}
+        </div>
+      </div>
+
+      <div className="absolute bottom-2 left-2 px-2.5 py-0.5 rounded-full bg-black/75 border border-white/15 text-[11px] font-semibold text-white flex items-center gap-1">
+        <Video className="w-3 h-3 text-rose-400" />
+        <span>
+          {error
+            ? 'Tap to open'
+            : durationSec
+            ? `Video · ${durationSec}s`
+            : 'Tap to watch'}
+        </span>
+      </div>
+    </div>
+  );
+};
+
 const CloudVideo: React.FC<{
   mediaUrl?: string;
   className: string;
@@ -157,32 +565,211 @@ const CloudVideo: React.FC<{
   controls?: boolean;
   muted?: boolean;
   preload?: 'none' | 'metadata' | 'auto';
-}> = ({ mediaUrl, className, autoPlay, controls, muted, preload = 'metadata' }) => {
-  const { src, loading, error } = useResolvedMediaSrc(mediaUrl);
-  if (loading) {
+}> = ({ mediaUrl, className, autoPlay, controls, muted, preload = 'auto' }) => {
+  const { src: resolvedSrc, loading, error: resolveError } = useResolvedMediaSrc(mediaUrl, 'video');
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [effectiveSrc, setEffectiveSrc] = useState<string | undefined>(resolvedSrc);
+  const [usedDataFallback, setUsedDataFallback] = useState(false);
+  const [convertingFallback, setConvertingFallback] = useState(false);
+  const [playbackError, setPlaybackError] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(Boolean(muted));
+
+  useEffect(() => {
+    setEffectiveSrc(resolvedSrc);
+    setUsedDataFallback(false);
+    setConvertingFallback(false);
+    setPlaybackError(false);
+    setIsPlaying(false);
+    setIsMuted(Boolean(muted));
+  }, [resolvedSrc, mediaUrl, muted]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.muted = isMuted;
+    }
+  }, [isMuted, effectiveSrc]);
+
+  const tryStartPlayback = useCallback(async () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    try {
+      await vid.play();
+      setIsPlaying(true);
+    } catch {
+      // Android WebView / mobile browsers often block unmuted autoplay outside direct user click
+      if (!vid.muted) {
+        vid.muted = true;
+        setIsMuted(true);
+        try {
+          await vid.play();
+          setIsPlaying(true);
+          return;
+        } catch {
+          // user tap overlay handles explicit gesture
+        }
+      }
+      setIsPlaying(false);
+    }
+  }, []);
+
+  const triggerDataUrlFallback = useCallback(async () => {
+    if (usedDataFallback || convertingFallback) {
+      setPlaybackError(true);
+      return;
+    }
+    setUsedDataFallback(true);
+    setConvertingFallback(true);
+    try {
+      const dataUrl = await getCloudMediaDataUrlFallback(mediaUrl, effectiveSrc, 'video');
+      setEffectiveSrc(dataUrl);
+      setPlaybackError(false);
+    } catch {
+      setPlaybackError(true);
+    } finally {
+      setConvertingFallback(false);
+    }
+  }, [usedDataFallback, convertingFallback, mediaUrl, effectiveSrc]);
+
+  // Proactively fall back from blob: to data: URL if Android WebView stalls without loading metadata
+  useEffect(() => {
+    if (!effectiveSrc || !effectiveSrc.startsWith('blob:') || usedDataFallback) return;
+    const timer = window.setTimeout(() => {
+      const vid = videoRef.current;
+      if (vid && vid.readyState === 0 && !vid.error) {
+        void triggerDataUrlFallback();
+      }
+    }, 2200);
+    return () => window.clearTimeout(timer);
+  }, [effectiveSrc, usedDataFallback, triggerDataUrlFallback]);
+
+  if (loading || convertingFallback) {
     return (
-      <div className="min-h-[140px] min-w-[180px] bg-zinc-900 flex items-center justify-center">
-        <Loader2 className="w-5 h-5 text-indigo-300 animate-spin" />
+      <div className="min-h-[200px] min-w-[220px] rounded-2xl bg-zinc-900 flex flex-col items-center justify-center gap-2 p-6">
+        <Loader2 className="w-6 h-6 text-indigo-300 animate-spin" />
+        <span className="text-xs text-slate-300">
+          {convertingFallback ? 'Preparing video player...' : 'Loading video...'}
+        </span>
       </div>
     );
   }
-  if (error || !src) {
+
+  if (resolveError || !effectiveSrc || playbackError) {
     return (
-      <div className="min-h-[120px] min-w-[180px] bg-zinc-900 flex items-center justify-center px-3 text-xs text-slate-400">
-        Video unavailable
+      <div className="min-h-[180px] min-w-[220px] max-w-xs rounded-2xl bg-zinc-900 border border-white/10 flex flex-col items-center justify-center gap-3 p-5 text-center">
+        <Video className="w-8 h-8 text-rose-400" />
+        <div className="text-xs text-slate-300">
+          {resolveError ? 'Video unavailable or expired.' : 'Could not play this video format directly.'}
+        </div>
+        <div className="flex items-center gap-2">
+          {!resolveError && effectiveSrc && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlaybackError(false);
+                  if (!usedDataFallback) {
+                    void triggerDataUrlFallback();
+                  } else if (videoRef.current) {
+                    videoRef.current.load();
+                    void tryStartPlayback();
+                  }
+                }}
+                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white flex items-center gap-1"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Retry</span>
+              </button>
+              <a
+                href={effectiveSrc}
+                download="chat-video.mp4"
+                className="px-3 py-1.5 rounded-xl bg-indigo-500 hover:bg-indigo-600 text-xs font-semibold text-white flex items-center gap-1"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Save</span>
+              </a>
+            </>
+          )}
+        </div>
       </div>
     );
   }
+
   return (
-    <video
-      src={src}
-      autoPlay={autoPlay}
-      controls={controls}
-      playsInline
-      muted={muted}
-      preload={preload}
-      className={className}
-    />
+    <div className="relative w-full h-full flex items-center justify-center">
+      <video
+        ref={videoRef}
+        key={effectiveSrc}
+        src={effectiveSrc}
+        autoPlay={autoPlay}
+        controls={controls}
+        playsInline
+        muted={isMuted}
+        preload={preload}
+        onLoadedData={() => {
+          if (autoPlay) {
+            void tryStartPlayback();
+          }
+        }}
+        onPlay={() => setIsPlaying(true)}
+        onPause={() => setIsPlaying(false)}
+        onEnded={() => setIsPlaying(false)}
+        onError={() => {
+          void triggerDataUrlFallback();
+        }}
+        className={className}
+      />
+
+      {controls && !isPlaying && (
+        <button
+          type="button"
+          onClick={() => {
+            const vid = videoRef.current;
+            if (!vid) return;
+            vid.muted = isMuted;
+            void vid
+              .play()
+              .then(() => setIsPlaying(true))
+              .catch(() => {
+                vid.muted = true;
+                setIsMuted(true);
+                void vid.play().then(() => setIsPlaying(true)).catch(() => {});
+              });
+          }}
+          aria-label="Play video"
+          className="absolute inset-0 m-auto w-16 h-16 rounded-full bg-black/75 hover:bg-black/90 border border-white/30 text-white flex items-center justify-center shadow-2xl transition active:scale-95"
+        >
+          <Play className="w-7 h-7 fill-white ml-1" />
+        </button>
+      )}
+
+      {controls && (
+        <button
+          type="button"
+          onClick={() => {
+            const nextMuted = !isMuted;
+            setIsMuted(nextMuted);
+            if (videoRef.current) {
+              videoRef.current.muted = nextMuted;
+              if (!nextMuted) {
+                void videoRef.current.play().catch(() => {});
+              }
+            }
+          }}
+          aria-label={isMuted ? 'Unmute video' : 'Mute video'}
+          className="absolute top-3 right-3 px-3 py-1.5 rounded-full bg-black/75 border border-white/25 text-xs font-semibold text-white flex items-center gap-1.5 shadow-lg"
+        >
+          {isMuted ? (
+            <>
+              <VolumeX className="w-3.5 h-3.5 text-amber-300" />
+              <span>Tap for sound</span>
+            </>
+          ) : (
+            <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+          )}
+        </button>
+      )}
+    </div>
   );
 };
 
@@ -191,7 +778,7 @@ const CloudAudio: React.FC<{
   className: string;
   autoPlay?: boolean;
 }> = ({ mediaUrl, className, autoPlay }) => {
-  const { src, loading, error } = useResolvedMediaSrc(mediaUrl);
+  const { src, loading, error } = useResolvedMediaSrc(mediaUrl, 'voice');
   if (loading) {
     return (
       <div className="h-8 flex items-center gap-2 text-[11px] text-slate-300">
@@ -330,10 +917,32 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
   const [discreetMode, setDiscreetMode] = useState<boolean>(Boolean(saved.discreetMode));
   const [chatPreview, setChatPreview] = useState<boolean>(saved.chatPreview !== false);
   const [notifyOnline, setNotifyOnline] = useState<boolean>(saved.notifyOnline !== false);
+  // Strictly OFF by default & APK-only — user manually turns ON inside APK app
+  const [stayInChat, setStayInChat] = useState<boolean>(
+    () => isNativeAndroid() && Boolean(saved.stayInChat)
+  );
+  const [openChatOnLaunch, setOpenChatOnLaunch] = useState<boolean>(
+    () => isNativeAndroid() && Boolean(saved.openChatOnLaunch)
+  );
   const [notifStatusMsg, setNotifStatusMsg] = useState<string | null>(null);
   const [nativeStatus, setNativeStatus] = useState(() => getNativeBackgroundStatus());
   const [inAppAlert, setInAppAlert] = useState<InAppAlertPayload | null>(null);
   const inAppAlertTimerRef = useRef<number | null>(null);
+  const [downloadingMediaId, setDownloadingMediaId] = useState<string | null>(null);
+  const [downloadNotice, setDownloadNotice] = useState<{ text: string; isError?: boolean } | null>(
+    null
+  );
+  const downloadNoticeTimerRef = useRef<number | null>(null);
+
+  const showDownloadNotice = useCallback((text: string, isError = false) => {
+    setDownloadNotice({ text, isError });
+    if (downloadNoticeTimerRef.current !== null) {
+      window.clearTimeout(downloadNoticeTimerRef.current);
+    }
+    downloadNoticeTimerRef.current = window.setTimeout(() => {
+      setDownloadNotice(null);
+    }, 3000);
+  }, []);
 
   const showChatAlert = useCallback((payload: InAppAlertPayload) => {
     setInAppAlert(payload);
@@ -356,6 +965,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           guestName: guestNameRef.current || 'Guest',
           roomCode,
           savedChannels,
+          stayInChat: notifPrefsRef.current.stayInChat,
+          openChatOnLaunch: notifPrefsRef.current.openChatOnLaunch,
         });
       }
     };
@@ -376,6 +987,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     discreetMode,
     chatPreview,
     notifyOnline,
+    stayInChat,
+    openChatOnLaunch,
   });
   useEffect(() => {
     notifPrefsRef.current = {
@@ -385,8 +998,19 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       discreetMode,
       chatPreview,
       notifyOnline,
+      stayInChat,
+      openChatOnLaunch,
     };
-  }, [notifEnabled, panelNotification, vibrationEnabled, discreetMode, chatPreview, notifyOnline]);
+  }, [
+    notifEnabled,
+    panelNotification,
+    vibrationEnabled,
+    discreetMode,
+    chatPreview,
+    notifyOnline,
+    stayInChat,
+    openChatOnLaunch,
+  ]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -423,6 +1047,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
         discreetMode,
         chatPreview,
         notifyOnline,
+        stayInChat: isNativeAndroid() ? stayInChat : false,
+        openChatOnLaunch: isNativeAndroid() ? openChatOnLaunch : false,
       })
     );
     window.dispatchEvent(new Event('ludostar:prefs-updated'));
@@ -437,6 +1063,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       notifyOnline,
       panelNotification,
       vibration: vibrationEnabled,
+      stayInChat: isNativeAndroid() ? stayInChat : false,
+      openChatOnLaunch: isNativeAndroid() ? openChatOnLaunch : false,
     });
   }, [
     restoringChannel,
@@ -451,6 +1079,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     discreetMode,
     chatPreview,
     notifyOnline,
+    stayInChat,
+    openChatOnLaunch,
   ]);
 
   // Auto-restore last joined channel on app reopen (no login required)
@@ -1128,14 +1758,17 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
       return;
     }
 
-    const fallbackMime = isVideo ? 'video/mp4' : 'image/jpeg';
+    const normalizedMime = normalizePlayableMimeType(
+      file.type,
+      isVideo ? 'video' : 'photo'
+    );
     setMediaError(null);
     setUploadingMedia(true);
     try {
       await handleSendCameraMedia({
         kind: isVideo ? 'video' : 'photo',
         blob: file,
-        mimeType: file.type || fallbackMime,
+        mimeType: normalizedMime,
         caption: '',
         vanish: vanishMode,
       });
@@ -1270,6 +1903,55 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
     }
   };
 
+  const handleDownloadMedia = useCallback(
+    async (msg: ChatMessage, e?: React.MouseEvent) => {
+      e?.stopPropagation();
+      if (!msg.mediaUrl || (msg.type !== 'photo' && msg.type !== 'video' && msg.type !== 'voice')) {
+        return;
+      }
+      if (downloadingMediaId === msg.id) return;
+
+      setDownloadingMediaId(msg.id);
+      try {
+        const kindHint: MediaKindHint = msg.type === 'video' ? 'video' : msg.type === 'voice' ? 'voice' : 'photo';
+        const { blob, mimeType } = await resolveCloudMediaBlob(msg.mediaUrl, undefined, kindHint);
+        const finalMime = msg.mimeType || mimeType || (kindHint === 'video' ? 'video/mp4' : 'image/jpeg');
+        const ext = mimeToFileExt(finalMime, kindHint);
+        const stamp = new Date(msg.createdAt || Date.now())
+          .toISOString()
+          .replace(/[:.]/g, '-')
+          .slice(0, 19);
+        const fileName = `LudoStar_${msg.type}_${stamp}.${ext}`;
+
+        if (isNativeAndroid()) {
+          const dataUrl = await blobToDataUrl(blob);
+          const ok = saveNativeMediaToDownloads(dataUrl, fileName, finalMime);
+          if (ok) {
+            showDownloadNotice('Saved to Gallery / Downloads!');
+          } else {
+            showDownloadNotice('Could not save file on device.', true);
+          }
+        } else {
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = fileName;
+          a.rel = 'noopener';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+          showDownloadNotice('Download started!');
+        }
+      } catch {
+        showDownloadNotice('Download failed. Please try again.', true);
+      } finally {
+        setDownloadingMediaId((cur) => (cur === msg.id ? null : cur));
+      }
+    },
+    [downloadingMediaId, showDownloadNotice]
+  );
+
   const handleOpenSnap = (msg: ChatMessage) => {
     setActiveSnap(msg);
   };
@@ -1395,6 +2077,8 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
           notifyOnline,
           panelNotification,
           vibration: vibrationEnabled,
+          stayInChat: isNativeAndroid() ? stayInChat : false,
+          openChatOnLaunch: isNativeAndroid() ? openChatOnLaunch : false,
         });
         setNotifStatusMsg(
           'In-app alerts ON! Tap "App Notifications" below and allow Notifications for 24/7 phone panel alerts.'
@@ -2021,7 +2705,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 /* Standard Photo / Video Bubble */
                 <div
                   onClick={() => handleOpenSnap(m)}
-                  className="max-w-[72%] rounded-2xl overflow-hidden bg-black/50 border border-white/15 cursor-pointer shadow-lg"
+                  className="relative max-w-[72%] rounded-2xl overflow-hidden bg-black/50 border border-white/15 cursor-pointer shadow-lg"
                 >
                   {m.type === 'photo' ? (
                     <CloudPhoto
@@ -2030,22 +2714,27 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                       className="max-h-72 w-full object-cover"
                     />
                   ) : (
-                    <div className="relative min-h-[120px] min-w-[180px] bg-zinc-900">
-                      <CloudVideo
-                        mediaUrl={m.mediaUrl}
-                        muted
-                        className="max-h-72 w-full object-cover"
-                      />
-                      <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
-                        <div className="px-3 py-1.5 rounded-full bg-black/75 text-xs font-bold flex items-center gap-1.5">
-                          <Video className="w-3.5 h-3.5 text-rose-400" />
-                          <span>Tap to play {m.durationSec ? `(${m.durationSec}s)` : ''}</span>
-                        </div>
-                      </div>
-                    </div>
+                    <CloudVideoThumbnail
+                      mediaUrl={m.mediaUrl}
+                      durationSec={m.durationSec}
+                    />
                   )}
+                  <button
+                    type="button"
+                    onClick={(e) => void handleDownloadMedia(m, e)}
+                    disabled={downloadingMediaId === m.id}
+                    aria-label={m.type === 'video' ? 'Download video' : 'Download photo'}
+                    title={m.type === 'video' ? 'Download video' : 'Download photo'}
+                    className="absolute bottom-2 right-2 w-8 h-8 rounded-full bg-black/75 hover:bg-black border border-white/25 text-white flex items-center justify-center shadow-lg transition active:scale-95 disabled:opacity-60 z-10"
+                  >
+                    {downloadingMediaId === m.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                  </button>
                   {m.caption && (
-                    <div className="px-3 py-2 text-xs text-white/90 bg-black/40">{m.caption}</div>
+                    <div className="px-3 py-2 pr-12 text-xs text-white/90 bg-black/40">{m.caption}</div>
                   )}
                 </div>
               )}
@@ -2210,20 +2899,39 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 {activeSnap.vanish ? 'Vanishes after closing' : formatTime(activeSnap.createdAt)}
               </div>
             </div>
-            <button
-              onClick={handleCloseSnap}
-              className="w-11 h-11 rounded-full bg-white/15 text-white flex items-center justify-center"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <div className="flex items-center gap-2">
+              {(activeSnap.type === 'photo' || activeSnap.type === 'video') && (
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadMedia(activeSnap)}
+                  disabled={downloadingMediaId === activeSnap.id}
+                  aria-label="Download media"
+                  title="Save to device"
+                  className="h-10 px-3.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5 transition active:scale-95 disabled:opacity-60"
+                >
+                  {downloadingMediaId === activeSnap.id ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  <span>Save</span>
+                </button>
+              )}
+              <button
+                onClick={handleCloseSnap}
+                aria-label="Close viewer"
+                className="w-11 h-11 rounded-full bg-white/15 text-white flex items-center justify-center"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
           </div>
 
-          <div className="flex-1 flex items-center justify-center overflow-hidden p-4 min-h-0">
+          <div className="relative flex-1 flex items-center justify-center overflow-hidden p-2 sm:p-4 min-h-0">
             {activeSnap.type === 'photo' ? (
-              <CloudPhoto
+              <ZoomableCloudPhoto
                 mediaUrl={activeSnap.mediaUrl}
                 alt={activeSnap.caption || 'Snap'}
-                className="max-h-full max-w-full object-contain"
               />
             ) : activeSnap.type === 'voice' ? (
               <div className="w-full max-w-xs rounded-3xl bg-[#161b2c] border border-violet-400/40 p-6 flex flex-col items-center gap-4 text-center">
@@ -2239,7 +2947,7 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 autoPlay
                 controls
                 preload="auto"
-                className="max-h-full max-w-full object-contain"
+                className="w-full h-full max-h-full max-w-full object-contain rounded-xl bg-black"
               />
             )}
           </div>
@@ -2519,6 +3227,64 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                   {notifyOnline ? 'ON' : 'OFF'}
                 </button>
               </div>
+
+              {/* APK-Only Direct Chat Controls (Strictly OFF by default; hidden on Web) */}
+              {nativeStatus.isAndroid && (
+                <>
+                  <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
+                    <div className="flex items-center gap-2 pr-2">
+                      <MessageSquare className="w-4 h-4 text-cyan-300 shrink-0" />
+                      <div>
+                        <div className="text-xs font-semibold">Stay in Chat &amp; Direct Open</div>
+                        <div className="text-[10px] text-slate-400">
+                          Stay in chat on app switch &amp; open chat directly from notifications
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        const next = !stayInChat;
+                        setStayInChat(next);
+                        void updatePushPreferences({ guestId: effectiveGuestId, stayInChat: next });
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+                        stayInChat ? 'bg-cyan-400 text-slate-950' : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {stayInChat ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between p-3 rounded-xl bg-black/30 border border-white/10">
+                    <div className="flex items-center gap-2 pr-2">
+                      <Smartphone className="w-4 h-4 text-amber-300 shrink-0" />
+                      <div>
+                        <div className="text-xs font-semibold">Direct Open Chat on App Launch</div>
+                        <div className="text-[10px] text-slate-400">
+                          Skip Home screen &amp; open chat directly when launching or reopening app
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => {
+                        const next = !openChatOnLaunch;
+                        setOpenChatOnLaunch(next);
+                        void updatePushPreferences({
+                          guestId: effectiveGuestId,
+                          openChatOnLaunch: next,
+                        });
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+                        openChatOnLaunch
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {openChatOnLaunch ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+                </>
+              )}
 
               {/* Android Background App & Battery Permissions (for APK 24/7 delivery when closed) */}
               {nativeStatus.isAndroid && (
@@ -2812,6 +3578,69 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
                 </span>
               </button>
 
+              {nativeStatus.isAndroid && (
+                <>
+                  <div className="px-3.5 py-2.5 rounded-xl bg-[#161616] border border-white/10 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <MessageSquare className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white">
+                          Stay in Chat &amp; Direct Open
+                        </div>
+                        <div className="text-[10px] text-slate-400 leading-tight">
+                          Keep chat open &amp; open directly on notification tap
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !stayInChat;
+                        setStayInChat(next);
+                        void updatePushPreferences({ guestId: effectiveGuestId, stayInChat: next });
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+                        stayInChat ? 'bg-cyan-400 text-slate-950' : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {stayInChat ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+
+                  <div className="px-3.5 py-2.5 rounded-xl bg-[#161616] border border-white/10 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Smartphone className="w-4 h-4 text-amber-400 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white">
+                          Direct Open Chat on App Launch
+                        </div>
+                        <div className="text-[10px] text-slate-400 leading-tight">
+                          Skip Home screen &amp; open chat directly when reopening app
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !openChatOnLaunch;
+                        setOpenChatOnLaunch(next);
+                        void updatePushPreferences({
+                          guestId: effectiveGuestId,
+                          openChatOnLaunch: next,
+                        });
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
+                        openChatOnLaunch
+                          ? 'bg-amber-400 text-slate-950'
+                          : 'bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      {openChatOnLaunch ? 'ON' : 'OFF'}
+                    </button>
+                  </div>
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -2912,6 +3741,19 @@ export const PrivateChatRoom: React.FC<PrivateChatRoomProps> = ({
             setPinNotice('4-digit PIN saved and turned On.');
           }}
         />
+      )}
+
+      {/* Download Toast Feedback */}
+      {downloadNotice && (
+        <div
+          className={`fixed bottom-20 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-xl text-xs font-semibold shadow-xl border backdrop-blur-md ${
+            downloadNotice.isError
+              ? 'bg-rose-950/90 border-rose-400/40 text-rose-200'
+              : 'bg-emerald-950/90 border-emerald-400/40 text-emerald-200'
+          }`}
+        >
+          {downloadNotice.text}
+        </div>
       )}
     </div>
   );

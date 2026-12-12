@@ -49,20 +49,24 @@ self.addEventListener('push', (event: PushEvent) => {
   event.waitUntil(self.registration.showNotification(title, options));
 });
 
-// Handle notification click: focus existing window or open app
+// Handle notification click: focus existing window and optionally direct-open chat if enabled in app settings
 self.addEventListener('notificationclick', (event: NotificationEvent) => {
   event.notification.close();
-  const targetUrl = (event.notification.data && event.notification.data.url) || '/';
+  const baseUrl = (event.notification.data && event.notification.data.url) || '/';
+  const directUrl = baseUrl.includes('?') ? `${baseUrl}&openChat=1` : `${baseUrl}?openChat=1`;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
+        if ('postMessage' in client) {
+          client.postMessage({ type: 'OPEN_CHAT_FROM_NOTIFICATION' });
+        }
         if ('focus' in client) {
           return client.focus();
         }
       }
       if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
+        return self.clients.openWindow(directUrl);
       }
       return undefined;
     })
